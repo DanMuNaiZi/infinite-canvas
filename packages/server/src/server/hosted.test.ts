@@ -1,0 +1,180 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type RequestListener, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { decodeArchiveInstall, encodeArchiveInstall } from "@infinite-canvas/shared/work-archive";
+import { createHostedCanvasApp } from "./hosted.js";
+
+const canvasOrigin = "https://canvas.example.test";
+const dashboardOrigin = "https://dashboard.example.test";
+
+async function listen(handler: RequestListener) {
+    const server = createServer(handler);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    return {
+        base: "http://127.0.0.1:" + address.port,
+        close: () => new Promise<void>((resolve) => {
+            server.close(() => resolve());
+            server.closeAllConnections();
+        }),
+    };
+}
+
+test("hosted Canvas isolates account data and relays models using its own grant", async (t) => {
+    const root = await mkdtemp(path.join(tmpdir(), "canvas-hosted-"));
+    const webRoot = path.join(root, "web");
+    const dataDir = path.join(root, "data");
+    const servers: Array<() => Promise<void>> = [];
+    await mkdir(webRoot);
+    await writeFile(path.join(webRoot, "index.html"), "canvas web");
+    const issuedFormat = "canvas_grant_header.payload.signature";
+    const grants = new Map<string, number>([["alice", 7], ["alice-second", 7], ["bob", 22], ["expired", 22], [issuedFormat, 7]]);
+    let upstreamStream: ServerResponse | undefined;
+    const gateway = await listen((req, res) => {
+        const authorization = req.headers.authorization ?? "";
+        if (req.url === "/api/canvas/introspect" && req.method === "POST") {
+            const grant = authorization.slice("Bearer ".length);
+            if (!authorization.startsWith("Bearer ") || !grants.has(grant)) return void res.writeHead(401).end();
+            return void res.setHeader("content-type", "application/json").end(JSON.stringify({
+                success: true,
+                data: { user_id: grants.get(grant), origin: canvasOrigin,
+                    expires_at: Math.floor(Date.now() / 1000) + (grant === "expired" ? -1 : 60) },
+            }));
+        }
+        if (req.url === "/v1/redirect") return void res.writeHead(302, { Location: "/api/canvas/introspect" }).end();
+        if (req.url === "/v1/stream") {
+            upstreamStream = res;
+            return void res.writeHead(200, { "Content-Type": "text/event-stream" }).write("data: first source chunk\n\n");
+        }
+        if (req.url?.startsWith("/v1beta/")) {
+            const chunks: Uint8Array[] = [];
+            req.on("data", (chunk) => chunks.push(chunk));
+            req.on("end", () => res.setHeader("content-type", "application/json").end(JSON.stringify({
+                url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString(),
+            })));
+            return;
+        }
+        res.writeHead(404).end();
+    });
+    t.after(async () => {
+        await Promise.all(servers.map((close) => close()));
+        await gateway.close();
+        await rm(root, { recursive: true, force: true });
+    });
+    const open = async () => {
+        const hosted = createHostedCanvasApp({ dataDir, webRoot, newApiOrigin: gateway.base, canvasOrigin, dashboardOrigin });
+        const http = await listen(hosted.app);
+        const close = async () => {
+            await hosted.close();
+            await http.close();
+        };
+        servers.push(close);
+        return {
+            http,
+            close,
+            call: (route: string, grant: string, init?: RequestInit) => {
+                const headers = new Headers(init?.headers);
+                if (grant) headers.set("x-canvas-session", grant);
+                return fetch(http.base + route, { ...init, headers });
+            },
+        };
+    };
+    const first = await open();
+    const { call } = first;
+    assert.equal(await (await call("/", "")).text(), "canvas web");
+    assert.equal(await (await call("/canvas", "")).text(), "canvas web");
+    assert.equal(await (await call("/canvas/project-alice", "")).text(), "canvas web");
+    assert.deepEqual(await (await call("/api/hosted/me", issuedFormat)).json(), { userId: 7 });
+    assert.match((await call("/", "")).headers.get("content-security-policy") ?? "", /frame-ancestors https:\/\/dashboard\.example\.test/);
+    assert.equal((await call("/api/hosted/me", "", { headers: { authorization: "Bearer alice" } })).status, 401);
+    assert.equal((await call("/api/hosted/me", "expired")).headers.get("x-canvas-session-invalid"), "1");
+    assert.equal((await call("/api/hosted/me", "alice", { headers: { origin: "https://other.example.test" } })).status, 403);
+    const identity = await call("/api/hosted/me?userId=22", "alice", { headers: { "x-canvas-user-id": "22" } });
+    assert.deepEqual(await identity.json(), { userId: 7 });
+    assert.match(identity.headers.get("cache-control") ?? "", /no-store/);
+    const jsonInit = (method: string, obj: unknown) => ({
+        method, headers: { "content-type": "application/json" }, body: JSON.stringify(obj),
+    });
+    const eventResponse = await call("/api/storage/events", "alice-second");
+    assert.match(eventResponse.headers.get("content-type") ?? "", /text\/event-stream/);
+    const events = eventResponse.body!.getReader();
+    assert.match(new TextDecoder().decode((await events.read()).value), /"type":"ready"/);
+    const records = ["/api/storage/imageRecords/same", "/api/storage/preferences/same"];
+    const media = "/api/assets/media/same";
+    await Promise.all(records.map(async (route) => {
+        const saved = await call(route, "alice", jsonInit("PUT", { value: route, clientId: "writer" }));
+        assert.equal(saved.status, 200);
+        assert.equal(await (await call(route, "bob")).json(), null);
+        assert.equal((await (await call(route, "alice-second")).json()).value, route);
+    }));
+    assert.match(new TextDecoder().decode((await events.read()).value), /"type":"(?:change|ready)"/);
+    assert.equal((await call(media, "alice", { method: "PUT", body: "alice media", headers: { "x-canvas-client-id": "writer", "content-type": "video/mp4" } })).status, 200);
+    assert.equal((await call(media, "bob")).status, 404);
+    assert.equal(await (await call(media, "alice-second")).text(), "alice media");
+    await events.cancel();
+    const stamp = "2026-12-03T00:00:00.000Z";
+    const document = {
+        schemaVersion: 1 as const, id: "project", title: "Alice project", createdAt: stamp, updatedAt: stamp,
+        nodes: [], connections: [],
+    };
+    const thread = { id: "thread", projectId: document.id, title: "Alice chat", updatedAt: stamp, items: [], messages: [] };
+    const archive = await encodeArchiveInstall({ target: { kind: "canvas", document, threads: [thread] }, files: [] });
+    const bytes = new Uint8Array(await archive.arrayBuffer());
+    assert.throws(() => decodeArchiveInstall(bytes, 256), { code: "STORAGE_INVALID" });
+    assert.equal((await call("/api/archive/install", "alice", { method: "POST", body: archive, headers: { "x-canvas-client-id": "writer" } })).status, 200);
+    for (const [route, value] of [["/api/storage/projects/project", document], ["/api/storage/chats/thread", thread]] as const) {
+        assert.equal(await (await call(route, "bob")).json(), null);
+        assert.deepEqual((await (await call(route, "alice-second")).json()).value, value);
+    }
+    const defaultChannel = await (await call("/api/channels", "alice")).json();
+    assert.equal(defaultChannel.channels[0].id, "newapi");
+    const savedChannels = await call("/api/channels", "alice", jsonInit("PUT", { clientId: "writer", channels: [{
+        id: "forged", name: "Test", baseUrl: "https://other.example.test",
+        groups: [{ id: "forged", name: "Test", apiKey: "do-not-persist", models: [{ name: "gpt", capability: "text" }] }],
+    }] }));
+    assert.equal(savedChannels.status, 200);
+    const channel = (await savedChannels.json()).channels[0];
+    assert.equal(channel.baseUrl, canvasOrigin);
+    assert.equal(channel.groups[0].id, "newapi");
+    assert.equal(channel.groups[0].apiKey, "newapi-workspace");
+    const record = await readFile(path.join(dataDir, "users", "7", "private", "channels", "channels.json"), "utf8");
+    assert.doesNotMatch(record, /do-not-persist|other\.example\.test/);
+    assert.deepEqual((await (await call("/api/channels", "bob")).json()).channels[0].groups[0].models, []);
+    assert.equal((await call("/api/storage/privateChannels/channels", "alice")).status, 400);
+    assert.equal((await call("/api/storage-inspection/open-folder", "alice", { method: "POST" })).status, 404);
+    assert.equal((await call("/api/models/execute", "alice", { method: "POST" })).status, 404);
+    const response = await call("/v1beta/models/gpt:streamGenerateContent?key=untrusted&alt=sse", "alice", {
+        ...jsonInit("POST", { model: "gpt", stream: true }),
+        headers: {
+            "content-type": "application/json", authorization: "Bearer untrusted", cookie: "secret=yes",
+            "x-canvas-grant": "bob", "x-api-key": "untrusted", "x-goog-api-key": "untrusted",
+        },
+    });
+    const forwarded = await response.json();
+    assert.equal(forwarded.url, "/v1beta/models/gpt:streamGenerateContent?alt=sse");
+    assert.equal(forwarded.headers["x-canvas-grant"], "alice");
+    for (const name of ["authorization", "cookie", "x-api-key", "x-goog-api-key", "x-canvas-session"]) assert.equal(forwarded.headers[name], undefined);
+    assert.deepEqual(JSON.parse(forwarded.body), { model: "gpt", stream: true });
+    assert.equal((await call("/v1/redirect", "alice")).status, 502);
+    const modelStream = await call("/v1/stream", "alice", { signal: AbortSignal.timeout(5000) });
+    const modelEvents = modelStream.body!.getReader();
+    assert.equal(new TextDecoder().decode((await modelEvents.read()).value), "data: first source chunk\n\n");
+    assert.ok(upstreamStream);
+    upstreamStream.end("data: [DONE]\n\n");
+    assert.equal(new TextDecoder().decode((await modelEvents.read()).value), "data: [DONE]\n\n");
+    assert.equal((await modelEvents.read()).done, true);
+    const revokedEvents = (await call("/api/storage/events", "alice")).body!.getReader();
+    assert.match(new TextDecoder().decode((await revokedEvents.read()).value), /"type":"ready"/);
+    grants.delete("alice");
+    assert.equal((await call(media, "alice")).status, 401);
+    assert.equal((await call("/api/storage/preferences/same", "alice-second", jsonInit("PUT", { value: "changed", clientId: "second-device" }))).status, 200);
+    assert.equal((await revokedEvents.read()).done, true);
+    await first.close();
+    const restarted = await open();
+    assert.equal(await (await restarted.call(media, "alice-second")).text(), "alice media");
+    assert.equal((await restarted.call(media, "bob")).status, 404);
+});

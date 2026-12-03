@@ -1,6 +1,7 @@
 import { StorageError, type StorageRecord } from "@infinite-canvas/shared/storage-data";
 import { requestStorage } from "@workbench/lib/storage-request";
 import type { StorageInspectionAdapter } from "./runtime";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 
 export function createHttpStorageInspection(): StorageInspectionAdapter {
     return {
@@ -24,7 +25,7 @@ export function createHttpStorageInspection(): StorageInspectionAdapter {
             const response = await requestStorage(`/api/storage-inspection/images/${encodeURIComponent(key)}/preview`, undefined, true);
             return response.status === 200 ? response.blob() : null;
         },
-        async openFolder() { await requestStorage("/api/storage-inspection/open-folder", { method: "POST" }); },
+        openFolder: isHostedCanvas ? undefined : async () => { await requestStorage("/api/storage-inspection/open-folder", { method: "POST" }); },
         async cleanup() { return (await requestStorage("/api/storage-inspection/cleanup", { method: "POST" })).json(); },
     };
 }

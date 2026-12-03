@@ -22,6 +22,7 @@ import { resolveNavigation } from "@workbench/lib/plugins/navigation";
 import { workspaceBinding } from "@workbench/lib/plugins/registry";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
 import { usePluginViewScope } from "@workbench/hooks/use-plugin-view-scope";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 
 const brand = <Link to="/" className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-base font-medium tracking-tight">
     <span className="size-5 bg-current" style={{ mask: "url(/logo.svg) center / contain no-repeat" }} />无限画布
@@ -77,10 +78,10 @@ export default function UserLayout({ children }: { children: ReactNode }) {
     const navigation = <AppTopNav items={items} brand={brand} actions={actions} />;
     const sidebar = !canvas;
     const [isDesktop, setIsDesktop] = useState(() => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(min-width: 64rem)").matches);
-    const [sidebarCollapsed, setSidebarCollapsed] = useState(() => typeof window !== "undefined" && localStorage.getItem("workbench-sidebar-collapsed") === "1");
+    const [sidebarCollapsed, setSidebarCollapsed] = useState(() => !isHostedCanvas && typeof window !== "undefined" && localStorage.getItem("workbench-sidebar-collapsed") === "1");
     const toggleSidebar = () => setSidebarCollapsed((value) => {
         const next = !value;
-        try { localStorage.setItem("workbench-sidebar-collapsed", next ? "1" : "0"); } catch { /* 本地偏好不可写时只影响下次打开 */ }
+        if (!isHostedCanvas) try { localStorage.setItem("workbench-sidebar-collapsed", next ? "1" : "0"); } catch { /* 本地偏好不可写时只影响下次打开 */ }
         return next;
     });
     useEffect(() => {

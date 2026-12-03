@@ -5,6 +5,7 @@ import { usePluginStore } from "@workbench/stores/use-plugin-store";
 import { activatePlugin, deactivatePlugin, setPluginStatus } from "./runtime";
 import { developmentFilesBase } from "./client-files";
 import { APP_VERSION } from "@workbench/constant/env";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 
 const development = new Map<string, InstalledPlugin>();
 // 已交给运行时的插件及其版本；启用的插件启动即加载，版本或文件变化就重新加载。
@@ -117,7 +118,7 @@ export function ensurePluginsLoaded() {
     return startup ??= (async () => {
         const config = await plugins.config();
         recovery = recovery || config.skipThirdPartyPlugins === true;
-        if (import.meta.env?.DEV) {
+        if (!isHostedCanvas && import.meta.env?.DEV) {
             try {
                 const response = await fetch(`${import.meta.env.BASE_URL}plugins/index.json`, { cache: "no-store" });
                 if (response.ok && response.headers.get("content-type")?.includes("json")) {

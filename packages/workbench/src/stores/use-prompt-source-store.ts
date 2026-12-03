@@ -1,6 +1,7 @@
 import { create, type StateCreator } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { StorageError } from "@infinite-canvas/shared/storage-data";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 
 import { DEFAULT_PROMPT_SOURCES, createPromptSource, type PromptSource } from "@workbench/services/api/prompt-source-presets";
 
@@ -30,7 +31,12 @@ type PromptSourceStore = {
 };
 
 type PromptSourceConfig = Pick<PromptSourceStore, "sources" | "schedule">;
-const preferences = createJSONStorage<PromptSourceConfig>(() => localStorage);
+const memory = new Map<string, string>();
+const preferences = createJSONStorage<PromptSourceConfig>(() => isHostedCanvas ? {
+    getItem: (key) => memory.get(key) ?? null,
+    setItem: (key, value) => { memory.set(key, value); },
+    removeItem: (key) => { memory.delete(key); },
+} : localStorage);
 
 const createPromptSourceState: StateCreator<PromptSourceStore, [], [["zustand/persist", PromptSourceConfig]]> = (publish, get, api) => {
     const save = (change: Partial<PromptSourceConfig>) => {

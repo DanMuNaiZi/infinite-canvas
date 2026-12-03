@@ -5,6 +5,7 @@ import { assertCallScript, toModelError } from "@infinite-canvas/model-runtime/e
 import { createCallScriptSource } from "@infinite-canvas/model-runtime/call-scripts/template";
 import { useCallScriptStore } from "@workbench/stores/use-call-script-store";
 import { normalizeLocalProxyUrl, useConfigStore } from "@workbench/stores/use-config-store";
+import { fetchHostedModel, isHostedCanvas } from "@workbench/lib/hosted-session";
 
 import type { ModelCapability } from "@infinite-canvas/shared/models";
 import type { ModelCall, ModelExecutionConfig } from "@infinite-canvas/shared/model-execution";
@@ -69,6 +70,7 @@ export function createBrowserScriptHost(signal?: AbortSignal): ScriptHost {
     };
     return {
         mapUrl: network.url,
+        fetch: isHostedCanvas ? fetchHostedModel : undefined,
         toBlob,
         toDataUrl: async (source) => {
             if (typeof source === "string" && source.startsWith("data:")) return source;

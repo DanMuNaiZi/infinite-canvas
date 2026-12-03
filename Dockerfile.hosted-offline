@@ -1,0 +1,19 @@
+# Offline build context contains the verified Node Linux binary, the compiled
+# workbench and the server bundle. Reuse the running gateway's Debian base.
+ARG NEWAPI_BASE
+FROM ${NEWAPI_BASE}
+WORKDIR /app
+ENV NODE_ENV=production PORT=3000 CANVAS_DATA_DIR=/var/lib/canvas CANVAS_WEB_ROOT=/app/apps/web/dist
+COPY node /usr/local/bin/node
+COPY NODE-LICENSE /licenses/NODE-LICENSE
+COPY THIRD-PARTY-NOTICES.txt /licenses/CANVAS-RUNTIME-NOTICES.txt
+COPY server.mjs /app/server.mjs
+COPY node_modules /app/node_modules
+COPY dist /app/apps/web/dist
+RUN chmod 0755 /usr/local/bin/node && node --version \
+    && node -e "if (typeof require('fs-native-extensions').tryLock !== 'function') process.exit(1)" \
+    && mkdir -p /var/lib/canvas && chown 65532:65532 /var/lib/canvas && chmod 0700 /var/lib/canvas
+USER 65532:65532
+EXPOSE 3000
+ENTRYPOINT ["/usr/local/bin/node", "/app/server.mjs"]
+CMD []

@@ -10,13 +10,14 @@ import { reportStorageError } from "./status";
 import { saveArchivePreferences } from "./browser-archive";
 import { assetLibraryKey } from "@infinite-canvas/shared/sync-records";
 import { openLocalSocket } from "@workbench/lib/local-socket";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 
-export function createHttpStorage(): StorageAdapter {
+export function createHttpStorage(connect = openLocalSocket): StorageAdapter {
     const clientId = crypto.randomUUID();
     const listeners = new Map<string, Set<(key: string | null) => void>>();
     const collections = new Map<string, StorageCollection>();
     const writes = new Map<string, Promise<unknown>>();
-    const closeSocket = openLocalSocket("/api/storage/events", (type, data) => {
+    const closeSocket = connect("/api/storage/events", (type, data) => {
         if (type === "ready") return listeners.forEach((callbacks) => callbacks.forEach((listener) => listener(null)));
         const change = data as StorageChange;
         if (change.clientId === clientId) return;
@@ -134,7 +135,7 @@ export function createHttpStorage(): StorageAdapter {
             }
         },
     };
-    const preferences = localforage.createInstance({ name: appDatabase, storeName: "device_preferences", driver: localforage.INDEXEDDB });
+    const preferences = isHostedCanvas ? collection("preferences") : localforage.createInstance({ name: appDatabase, storeName: "device_preferences", driver: localforage.INDEXEDDB });
     return {
         editAssetLibrary(edits) {
             const body = JSON.stringify(edits);

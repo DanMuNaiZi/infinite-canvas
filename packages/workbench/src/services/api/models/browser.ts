@@ -1,5 +1,5 @@
 import { network } from "@workbench/services/network/runtime";
-import { executeModel } from "@infinite-canvas/model-runtime/execute";
+import { assertCallScript, executeModel } from "@infinite-canvas/model-runtime/execute";
 import type { ModelCall } from "@infinite-canvas/shared/model-execution";
 import { useCallScriptStore } from "@workbench/stores/use-call-script-store";
 import { createBrowserScriptHost } from "../model-plugin";
@@ -8,6 +8,7 @@ import { observeModels } from "./observe";
 import { ModelExecutionError, modelErrorMessages, type ModelMediaInput } from "@infinite-canvas/shared/model-http";
 import { imageToDataUrl } from "@workbench/services/image-storage";
 import { readMediaBlob } from "@workbench/services/file-storage";
+import { fetchHostedModel, isHostedCanvas } from "@workbench/lib/hosted-session";
 
 type ModelReference = { kind: "image"; media: ModelMediaInput } | { kind: "media"; media: ModelMediaInput; temporaryUrls: Map<string, Blob> };
 
@@ -47,7 +48,7 @@ export function createBrowserModels(): ModelAdapter {
     return observeModels({
         async fetchText(config, protocol, url, init) {
             const target = network.url(url);
-            try { return await fetch(target, init); }
+            try { return await (isHostedCanvas ? fetchHostedModel : fetch)(target, init); }
             catch (error) {
                 if (init?.signal?.aborted) throw error;
                 throw new Error(target === url ? "TEXT_NETWORK_FAILED" : "TEXT_PROXY_FAILED", { cause: error });
@@ -88,6 +89,7 @@ export function createBrowserModels(): ModelAdapter {
             }
         },
         async queryVideoTask({ call, taskId }, options) {
+            if (isHostedCanvas) assertCallScript(useCallScriptStore.getState(), call, "video");
             const state = await executeModel({ ...browserRun(call, options), action: "video-query", taskId }, createBrowserScriptHost(options?.signal));
             return state.status === "failed" ? { status: "failed", error: state.message ?? modelErrorMessages.MODEL_TASK_FAILED } : state;
         },

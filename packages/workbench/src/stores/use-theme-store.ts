@@ -1,6 +1,7 @@
 import type { PluginAppearance } from "@infinite-canvas/plugin-sdk";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { preferenceStorage } from "@workbench/services/storage/persist";
 
 export type ThemeName = "light" | "dark";
 
@@ -21,6 +22,6 @@ export const useThemeStore = create<ThemeStore>()(
             selection: null,
             setTheme: (baseTheme) => set({ baseTheme, selection: null }),
         }),
-        { name: "infinite-canvas-v1:theme_store", version: 1, partialize: ({ baseTheme, selection }) => ({ baseTheme, selection }) },
+        { name: "infinite-canvas-v1:theme_store", storage: createJSONStorage(() => preferenceStorage), version: 1, partialize: ({ baseTheme, selection }) => ({ baseTheme, selection }) },
     ),
 );

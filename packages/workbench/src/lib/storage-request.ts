@@ -1,8 +1,9 @@
 import { StorageError } from "@infinite-canvas/shared/storage-data";
+import { fetchHosted, isHostedCanvas } from "./hosted-session";
 
 export async function requestStorage(path: string, init?: RequestInit, allowNotFound = false) {
     try {
-        const response = await fetch(path, init);
+        const response = await (isHostedCanvas ? fetchHosted : fetch)(path, init);
         if (!response.ok && !(allowNotFound && response.status === 404)) {
             if (response.status === 400) {
                 const body = await response.json().catch(() => null);
