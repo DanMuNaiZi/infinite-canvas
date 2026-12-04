@@ -291,7 +291,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
             if (!--active) drained?.();
         }
     });
-    const web = createStaticWeb(webRoot);
+    const web = createStaticWeb(webRoot, true);
     app.use((req, res, next) => /^\/(?:api|v1|v1beta|mcp|events)(?:\/|$)/i.test(req.path) ? next() : web(req, res, next));
     app.use((_req, res) => res.sendStatus(404));
     app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {

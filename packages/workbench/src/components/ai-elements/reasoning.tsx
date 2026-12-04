@@ -11,7 +11,9 @@ import { BrainIcon, ChevronDownIcon } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
 import {
   createContext,
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useContext,
   useEffect,
@@ -19,9 +21,9 @@ import {
   useRef,
   useState,
 } from "react";
-import { Streamdown } from "streamdown";
-
 import { Shimmer } from "./shimmer";
+
+const Streamdown = lazy(() => import("streamdown").then(({ Streamdown }) => ({ default: Streamdown })));
 
 interface ReasoningContextValue {
   isStreaming: boolean;
@@ -211,7 +213,9 @@ export const ReasoningContent = memo(
       )}
       {...props}
     >
-      <Streamdown>{children}</Streamdown>
+      <Suspense fallback={children}>
+        <Streamdown>{children}</Streamdown>
+      </Suspense>
     </CollapsibleContent>
   )
 );

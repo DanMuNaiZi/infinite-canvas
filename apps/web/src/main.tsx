@@ -52,6 +52,7 @@ async function start() {
     });
     try {
         await session.ready;
+        showStatus("正在加载画布…");
         const { startHosted } = await import("@infinite-canvas/workbench/startup/hosted");
         session.signal.throwIfAborted();
         await startHosted();

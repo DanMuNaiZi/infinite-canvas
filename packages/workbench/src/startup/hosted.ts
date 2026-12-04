@@ -5,6 +5,8 @@ import { initializeStorage } from "../services/storage/runtime";
 import { initializeChannels } from "../services/channels/runtime";
 import { createHostedChannels } from "../services/channels/hosted";
 import { initializeModels } from "../services/api/models/runtime";
+import { createBrowserModels } from "../services/api/models/browser";
+import { loadChannelConfig } from "../stores/use-config-store";
 import { initializeNetwork } from "../services/network/runtime";
 import { initializeWorkspaceConfig } from "../services/workspace-config/runtime";
 import { createHttpWorkspaceConfig } from "../services/workspace-config/http";
@@ -21,12 +23,8 @@ export async function startHosted() {
     initializeStorage(createHttpStorage(openHostedEvents));
     initializeStorageInspection(createHttpStorageInspection());
     initializeWorkspaceConfig(createHttpWorkspaceConfig());
-    await loadWorkspaceConfig();
     initializeNetwork({ kind: "server", url: (url) => url });
     initializeChannels(createHostedChannels());
-    const { loadChannelConfig } = await import("../stores/use-config-store");
-    await loadChannelConfig();
-    const { createBrowserModels } = await import("../services/api/models/browser");
     initializeModels(createBrowserModels());
     initializePlugins({
         async list() { return []; },
@@ -41,4 +39,5 @@ export async function startHosted() {
         source: disabledPluginOperation,
         asset: disabledPluginOperation,
     });
+    await Promise.all([loadWorkspaceConfig(), loadChannelConfig()]);
 }

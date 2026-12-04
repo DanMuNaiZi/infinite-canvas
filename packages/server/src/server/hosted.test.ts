@@ -31,6 +31,8 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     const servers: Array<() => Promise<void>> = [];
     await mkdir(webRoot);
     await writeFile(path.join(webRoot, "index.html"), "canvas web");
+    await mkdir(path.join(webRoot, "assets"));
+    await writeFile(path.join(webRoot, "assets", "workbench-aB12_xZ9.js"), "/* public application code */");
     const issuedFormat = "canvas_grant_header.payload.signature";
     const grants = new Map<string, number>([["alice", 7], ["alice-second", 7], ["bob", 22], ["expired", 22], [issuedFormat, 7]]);
     let upstreamStream: ServerResponse | undefined;
@@ -85,6 +87,10 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     };
     const first = await open();
     const { call } = first;
+    assert.match((await call("/assets/workbench-aB12_xZ9.js", "")).headers.get("cache-control") ?? "", /immutable/);
+    for (const url of ["/canvas", "/api/hosted/me", "/api/assets/images/workbench-aB12_xZ9.js", "/assets/missing-aB12_xZ9.js"]) {
+        assert.match((await call(url, "")).headers.get("cache-control") ?? "", /no-store/);
+    }
     assert.equal(await (await call("/", "")).text(), "canvas web");
     assert.equal(await (await call("/canvas", "")).text(), "canvas web");
     assert.equal(await (await call("/canvas/project-alice", "")).text(), "canvas web");
