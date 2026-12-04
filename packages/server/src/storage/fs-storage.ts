@@ -6,7 +6,7 @@ import { tryLock } from "fs-native-extensions";
 import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual } from "node:util";
 import { Readable } from "node:stream";
-import { canvasDocumentSchema, type CanvasDocument, type PluginStandaloneWork } from "@infinite-canvas/shared/canvas/schema/canvas";
+import { canvasDocumentSchema, type CanvasDocument, type CanvasNodeImage, type PluginStandaloneWork } from "@infinite-canvas/shared/canvas/schema/canvas";
 import {
     canCompareChatSync, canCompareWorkSync, chatSyncBaseline, nextRecordUpdatedAt, ordinaryChatWrite, projectDeletionSchema, sameChatSyncRecord, sameWorkOwner,
     serializeCanvasDocument, serializeStandaloneWork, serializeStorageData, storedChatSyncRecord, storedWorkSyncRecord, StorageError, workSyncBaseline,
@@ -362,6 +362,26 @@ export class FsStorage {
 
     saveAsset(collection: string, key: string, source: Readable, mime: string, clientId: string) {
         return this.commit(() => this.writeAsset(collection, key, source, mime, clientId));
+    }
+
+    attachGeneratedImage(projectId: string, nodeId: string, image: CanvasNodeImage) {
+        return this.commit(async () => {
+            const record = await this.read<CanvasDocument>("projects", projectId);
+            const document = record?.value;
+            const node = document?.nodes.find((item) => item.id === nodeId && item.type === "image");
+            const metadata = node?.metadata;
+            const slot = metadata?.images?.find((item) => item.id === image.id);
+            if (!record || !document || !metadata || !slot || slot.status !== "loading") return;
+            Object.assign(slot, image);
+            delete slot.errorDetails;
+            if (!metadata.primaryImageId || metadata.primaryImageId === image.id) {
+                Object.assign(metadata, { primaryImageId: image.id, content: image.content, storageKey: image.storageKey,
+                    naturalWidth: image.naturalWidth, naturalHeight: image.naturalHeight, mimeType: image.mimeType, bytes: image.bytes });
+            }
+            if (!metadata.images?.some((item) => item.status === "loading")) metadata.status = "success";
+            document.updatedAt = new Date().toISOString();
+            await this.replace("projects", { ...record, value: serializeCanvasDocument(document) }, "canvas-generation");
+        });
     }
 
     removeAsset(collection: string, key: string, clientId: string) {

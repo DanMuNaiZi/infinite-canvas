@@ -16,7 +16,7 @@ const syncWriteSchema = z.object({ expected: z.string().regex(/^[a-f0-9]{64}$/).
 const workSyncWriteSchema = syncWriteSchema.extend({ next: workSyncRecordSchema });
 const chatSyncWriteSchema = syncWriteSchema.extend({ next: chatSyncRecordSchema });
 const chatDeletionSchema = z.object({ next: chatSyncRecordSchema, clientId: z.string() }).strict();
-const hostedAssetBytes = 128 * 1024 * 1024;
+export const hostedAssetBytes = 128 * 1024 * 1024;
 
 async function sendAsset(res: Response, asset: { handle: FileHandle; mime: string }) {
     try {

@@ -8,7 +8,6 @@ import type { CanvasAgentSnapshot } from "@workbench/lib/canvas/canvas-agent-ops
 
 export type AgentCanvasContext = { signal: AbortSignal; snapshot: CanvasAgentSnapshot; applyOps: (ops?: CanvasAgentOp[]) => Promise<CanvasAgentSnapshot> };
 type AgentStore = {
-    width: number;
     panelOpen: boolean;
     panelClosing: boolean;
     activeTab: "chat" | "history" | "mcp";
@@ -17,7 +16,7 @@ type AgentStore = {
     controller: AbortController | null;
     liveItems: AgentChatItem[];
     compacting: boolean;
-    setAgentState: (patch: Partial<Pick<AgentStore, "width" | "activeTab" | "runningThreadId" | "controller" | "liveItems" | "compacting">>) => void;
+    setAgentState: (patch: Partial<Pick<AgentStore, "activeTab" | "runningThreadId" | "controller" | "liveItems" | "compacting">>) => void;
     setCanvasContext: (context: AgentCanvasContext | null) => void;
     openPanel: () => void;
     closePanel: () => void;
@@ -25,8 +24,11 @@ type AgentStore = {
 };
 
 export const CANVAS_AGENT_PANEL_MOTION_MS = 500;
-export const useAgentStore = create<AgentStore>()(persist((set, get) => ({
-    width: 440,
+// Only the width is a preference. Canvas snapshots and chat activity stay in memory.
+export const useAgentPanelSize = create<{ width: number }>()(persist(() => ({ width: 440 }), {
+    name: "infinite-canvas:agent_panel", storage: createJSONStorage(() => preferenceStorage),
+}));
+export const useAgentStore = create<AgentStore>()((set, get) => ({
     panelOpen: false,
     panelClosing: false,
     activeTab: "chat",
@@ -43,4 +45,4 @@ export const useAgentStore = create<AgentStore>()(persist((set, get) => ({
         setTimeout(() => { if (get().panelClosing) set({ panelClosing: false }); }, CANVAS_AGENT_PANEL_MOTION_MS);
     },
     togglePanel: () => get().panelOpen ? get().closePanel() : get().openPanel(),
-}), { name: "infinite-canvas:agent_panel", storage: createJSONStorage(() => preferenceStorage), partialize: ({ width }) => ({ width }) }));
+}));

@@ -11,7 +11,7 @@ import { ConfigExternalAgent } from "@workbench/components/layout/config-externa
 import { AgentPanelTabs } from "./agent-panel-tabs";
 import { useAgentChatStore } from "@workbench/stores/use-agent-chat-store";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
-import { CANVAS_AGENT_PANEL_MOTION_MS, useAgentStore } from "@workbench/stores/use-agent-store";
+import { CANVAS_AGENT_PANEL_MOTION_MS, useAgentPanelSize, useAgentStore } from "@workbench/stores/use-agent-store";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import "./agent-panel.css";
 
@@ -23,7 +23,9 @@ export function AgentPanel() {
     const busy = useAgentStore((state) => Boolean(state.runningThreadId));
     const historyReady = useAgentChatStore((state) => state.ready && !state.storageError);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    const width = useAgentStore((state) => state.width);
+    const savedWidth = useAgentPanelSize((state) => state.width);
+    const [dragWidth, setDragWidth] = useState<number | null>(null);
+    const width = dragWidth ?? savedWidth;
     const [resizing, setResizing] = useState(false);
     const panelOpen = useAgentStore((state) => state.panelOpen);
     const panelClosing = useAgentStore((state) => state.panelClosing);
@@ -36,17 +38,23 @@ export function AgentPanel() {
         event.preventDefault();
         const startX = event.clientX;
         const startWidth = width;
+        let finalWidth = startWidth;
         const onMove = (moveEvent: PointerEvent) => {
-            setAgentState({ width: Math.min(760, Math.max(360, startWidth + startX - moveEvent.clientX)) });
+            finalWidth = Math.min(760, Math.max(360, startWidth + startX - moveEvent.clientX));
+            setDragWidth(finalWidth);
         };
         const onUp = () => {
             window.removeEventListener("pointermove", onMove);
             window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onUp);
+            if (finalWidth !== startWidth) useAgentPanelSize.setState({ width: finalWidth });
+            setDragWidth(null);
             setResizing(false);
         };
         setResizing(true);
         window.addEventListener("pointermove", onMove);
         window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
     };
 
     if (!projectId) return null;

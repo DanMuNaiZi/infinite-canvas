@@ -36,9 +36,12 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     const issuedFormat = "canvas_grant_header.payload.signature";
     const grants = new Map<string, number>([["alice", 7], ["alice-second", 7], ["bob", 22], ["expired", 22], [issuedFormat, 7]]);
     let upstreamStream: ServerResponse | undefined;
+    let busy = false;
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7uoAAAAASUVORK5CYII=", "base64");
     const gateway = await listen((req, res) => {
         const authorization = req.headers.authorization ?? "";
         if (req.url === "/api/canvas/introspect" && req.method === "POST") {
+            if (busy) return void res.writeHead(429, { "Retry-After": "1" }).end();
             const grant = authorization.slice("Bearer ".length);
             if (!authorization.startsWith("Bearer ") || !grants.has(grant)) return void res.writeHead(401).end();
             return void res.setHeader("content-type", "application/json").end(JSON.stringify({
@@ -46,6 +49,9 @@ test("hosted Canvas isolates account data and relays models using its own grant"
                 data: { user_id: grants.get(grant), origin: canvasOrigin,
                     expires_at: Math.floor(Date.now() / 1000) + (grant === "expired" ? -1 : 60) },
             }));
+        }
+        if (req.url === "/v1/images/generations" && req.method === "POST") {
+            return void res.setHeader("content-type", "application/json").end(JSON.stringify({ data: [{ b64_json: png.toString("base64") }] }));
         }
         if (req.url === "/v1/redirect") return void res.writeHead(302, { Location: "/api/canvas/introspect" }).end();
         if (req.url === "/v1/stream") {
@@ -87,6 +93,41 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     };
     const first = await open();
     const { call } = first;
+    busy = true;
+    const limited = await call("/api/hosted/me", "alice");
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers.get("retry-after"), "1");
+    assert.equal(limited.headers.has("x-canvas-session-invalid"), false);
+    busy = false;
+    const started = new Date().toISOString();
+    const pendingProject = { schemaVersion: 1, id: "paid", title: "Paid image", createdAt: started, updatedAt: started, connections: [], nodes: [{
+        id: "node", type: "image", title: "Image", position: { x: 0, y: 0 }, width: 300, height: 300, metadata: { status: "loading", images: [{
+            id: "slot", status: "loading", content: "", naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "",
+        }] },
+    }] };
+    for (const actor of ["alice", "bob"]) {
+        assert.equal((await call("/api/storage/projects/paid", actor, {
+            method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ value: pendingProject, clientId: "test" }),
+        })).status, 200);
+    }
+    const generated = await call("/v1/images/generations", "alice", {
+        method: "POST", headers: { "X-Canvas-Image-Target": '["paid","node","slot"]' },
+    });
+    assert.equal(generated.status, 200);
+    const image = (await generated.json()).data[0];
+    assert.match(image.url, /^\/api\/assets\/images\//);
+    assert.equal(image.b64_json, undefined);
+    assert.deepEqual(Buffer.from(await (await call(image.url, "alice-second")).arrayBuffer()), png);
+    assert.equal((await call(image.url, "bob")).status, 404);
+    const library = await (await call("/api/storage/library/state", "alice")).json();
+    assert.equal(library.value.state.assets.length, 1);
+    assert.equal(library.value.state.assets[0].data.storageKey, decodeURIComponent(image.url.split("/").at(-1)));
+    assert.equal(await (await call("/api/storage/library/state", "bob")).json(), null);
+    const revived = (await (await call("/api/storage/projects/paid", "alice-second")).json()).value.nodes[0].metadata;
+    assert.equal(revived.status, "success");
+    assert.equal(revived.storageKey, library.value.state.assets[0].data.storageKey);
+    assert.equal(revived.images[0].storageKey, revived.storageKey);
+    assert.equal((await (await call("/api/storage/projects/paid", "bob")).json()).value.nodes[0].metadata.status, "loading");
     assert.match((await call("/assets/workbench-aB12_xZ9.js", "")).headers.get("cache-control") ?? "", /immutable/);
     for (const url of ["/canvas", "/api/hosted/me", "/api/assets/images/workbench-aB12_xZ9.js", "/assets/missing-aB12_xZ9.js"]) {
         assert.match((await call(url, "")).headers.get("cache-control") ?? "", /no-store/);

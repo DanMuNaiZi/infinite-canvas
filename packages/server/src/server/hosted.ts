@@ -1,4 +1,6 @@
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
+import { randomUUID, timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import { mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -8,7 +10,7 @@ import { z } from "zod";
 import { channelsSchema, type ModelChannel } from "@infinite-canvas/shared/channels";
 import { StorageError, type StorageChange } from "@infinite-canvas/shared/storage-data";
 import { FsStorage, publicStorageCollections } from "../storage/fs-storage.js";
-import { mountStorage } from "./storage.js";
+import { hostedAssetBytes, mountStorage } from "./storage.js";
 import { mountWorkspaceConfig } from "./workspace-config.js";
 import { createStaticWeb } from "./web.js";
 import { requestSignal } from "./request-signal.js";
@@ -19,6 +21,9 @@ type HostedOptions = {
     canvasOrigin: string;
     dashboardOrigin: string;
     webRoot: string;
+    imageRelayOrigin?: string;
+    ingressSecret?: string;
+    dashboardEntry?: string;
 };
 
 const storageRoute = /^\/api\/(?:archive|storage|storage-inspection|assets|workspace-config|channels)(?:\/|$)/;
@@ -68,7 +73,83 @@ function accountApp(storage: FsStorage, canvasOrigin: string) {
     return app;
 }
 
-async function relayModel(req: Request, res: Response, newApiOrigin: string, grant: string, signal: AbortSignal) {
+// Capture only inline raster results. Other formats retain their original response.
+// An already-paid response remains deliverable if archiving is unavailable.
+async function saveImageResponse(response: globalThis.Response, res: Response, storage: FsStorage, target?: [string, string, string]) {
+    const reader = response.body!.getReader();
+    const parts: Buffer[] = [];
+    let size = 0;
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(Buffer.from(value));
+        size += value.byteLength;
+        if (size > hostedAssetBytes) {
+            if (res.destroyed) { await reader.cancel(); return; }
+            const remaining = async function* () {
+                yield* parts;
+                while (true) { const item = await reader.read(); if (item.done) return; yield item.value; }
+            };
+            try { await pipeline(Readable.from(remaining()), res); }
+            finally { await reader.cancel().catch(() => undefined); }
+            return;
+        }
+    }
+    const original = Buffer.concat(parts, size);
+    try {
+        const body = JSON.parse(original.toString("utf8"));
+        const data = body?.data ?? body?.images ?? body?.results;
+        for (const item of Array.isArray(data) ? data : [data]) {
+            if (!item || typeof item !== "object") continue;
+            const encoded = item.b64_json || [item.dataUrl, item.url].find((s) => typeof s === "string" && s.startsWith("data:image/"));
+            if (typeof encoded !== "string" || !encoded) {
+                if (typeof item.url === "string" && /^https:\/\//i.test(item.url)) {
+                    const url = new URL(item.url);
+                    if (url.username || url.password) continue;
+                    const stamp = new Date().toISOString();
+                    await storage.editAssetLibrary({ remove: [], put: [{
+                        id: "generated-" + randomUUID(), kind: "image", title: "画布生成图片", source: "生成", coverUrl: url.href,
+                        createdAt: stamp, updatedAt: stamp, data: { dataUrl: url.href, bytes: 0, width: 0, height: 0, mimeType: "" },
+                    }] }, "canvas-generation");
+                }
+                continue;
+            }
+            const bytes = Buffer.from(encoded.replace(/^data:image\/[\w.+-]+;base64,/i, ""), "base64");
+            const png = bytes.length >= 24 && bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
+            const mimeType = png ? "image/png" : bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? "image/jpeg"
+                : bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP" ? "image/webp" : undefined;
+            if (!mimeType) continue;
+            const key = "generated-" + randomUUID();
+            const stamp = new Date().toISOString();
+            await storage.saveAsset("images", key, Readable.from([bytes]), mimeType, "canvas-generation");
+            try {
+                await storage.editAssetLibrary({ remove: [], put: [{
+                    id: key, kind: "image", title: "画布生成图片", source: "生成", coverUrl: "", createdAt: stamp, updatedAt: stamp,
+                    data: { storageKey: key, bytes: bytes.length, mimeType, width: png ? bytes.readUInt32BE(16) : 0, height: png ? bytes.readUInt32BE(20) : 0 },
+                }] }, "canvas-generation");
+            } catch (error) {
+                await storage.removeAsset("images", key, "canvas-generation").catch(() => undefined);
+                throw error;
+            }
+            item.url = "/api/assets/images/" + key;
+            delete item.b64_json;
+            delete item.dataUrl;
+            if (target) {
+                const [projectId, nodeId, slotId] = target;
+                await storage.attachGeneratedImage(projectId, nodeId, { id: slotId, status: "success", content: "", storageKey: key,
+                    naturalWidth: png ? bytes.readUInt32BE(16) : 0, naturalHeight: png ? bytes.readUInt32BE(20) : 0, bytes: bytes.length, mimeType });
+                target = undefined;
+            }
+        }
+        if (!res.destroyed) res.json(body);
+    } catch {
+        console.warn("[canvas] Could not archive a generated image; returning the original model response.");
+        if (!res.destroyed) res.end(original);
+    }
+}
+
+async function relayModel(req: Request, res: Response, newApiOrigin: string, grant: string, signal: AbortSignal,
+    image?: { storage: FsStorage; relayOrigin?: string; ingress?: string; ip: string }) {
     if (!["GET", "HEAD", "POST", "DELETE", "PUT", "PATCH"].includes(req.method)) {
         return void res.sendStatus(405);
     }
@@ -78,12 +159,19 @@ async function relayModel(req: Request, res: Response, newApiOrigin: string, gra
         || decoded.split("/").some((part) => part === "." || part === "..")) {
         return void res.sendStatus(400);
     }
-    const target = new URL(req.originalUrl, newApiOrigin);
-    if (target.origin !== newApiOrigin || !modelRoute.test(target.pathname)) return void res.sendStatus(400);
+    const upstream = image?.relayOrigin ?? newApiOrigin;
+    const target = new URL(req.originalUrl, upstream);
+    if (target.origin !== upstream || !modelRoute.test(target.pathname)) return void res.sendStatus(400);
     for (const name of [...target.searchParams.keys()]) {
         if (!["alt", "pageSize", "pageToken"].includes(name)) target.searchParams.delete(name);
     }
     const headers = new Headers({ "x-canvas-grant": grant });
+    if (image?.relayOrigin) {
+        headers.delete("x-canvas-grant");
+        headers.set("X-Canvas-Session", grant);
+        headers.set("X-Site-Ingress", image.ingress!);
+        headers.set("X-Real-IP", image.ip);
+    }
     for (const name of ["accept", "content-type", "anthropic-version", "anthropic-beta", "openai-beta"]) {
         const value = req.get(name);
         if (value) headers.set(name, value);
@@ -104,6 +192,19 @@ async function relayModel(req: Request, res: Response, newApiOrigin: string, gra
         if (value) res.set(name, value);
     }
     if (!response.body) return void res.end();
+    if (image && response.ok && response.headers.get("content-type")?.toLowerCase().includes("application/json")) {
+        let target: [string, string, string] | undefined;
+        const raw = req.get("X-Canvas-Image-Target");
+        if (raw && raw.length <= 400) {
+            try {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed) && parsed.length === 3 && parsed.every((id) => typeof id === "string" && /^[\w-]{1,128}$/.test(id))) {
+                    target = [parsed[0], parsed[1], parsed[2]];
+                }
+            } catch { /* A standalone generation can still be saved to the library. */ }
+        }
+        return saveImageResponse(response, res, image.storage, target);
+    }
     if (response.headers.get("content-type")?.includes("text/event-stream")) {
         res.set("X-Accel-Buffering", "no").flushHeaders();
     }
@@ -117,6 +218,9 @@ export function createHostedCanvasApp(options: HostedOptions) {
     const newApiOrigin = httpOrigin(options.newApiOrigin);
     const canvasOrigin = httpOrigin(options.canvasOrigin);
     const dashboardOrigin = httpOrigin(options.dashboardOrigin);
+    const imageRelayOrigin = options.imageRelayOrigin ? httpOrigin(options.imageRelayOrigin) : undefined;
+    const ingress = Buffer.from(options.ingressSecret ?? "");
+    if (imageRelayOrigin && ingress.length < 32) throw new Error("The primary image relay requires a trusted ingress secret.");
     const webRoot = realpathSync(options.webRoot);
     mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
     const dataDir = realpathSync(options.dataDir);
@@ -141,14 +245,26 @@ export function createHostedCanvasApp(options: HostedOptions) {
         for (const lease of leases.values()) await lease.closing;
     })();
 
-    async function introspect(grant: string, signal: AbortSignal) {
+    // Share only checks already in flight. A later request always observes revocation.
+    const verifying = new Map<string, ReturnType<typeof verifyGrant>>();
+    function introspect(grant: string, signal: AbortSignal, ip: string) {
+        signal.throwIfAborted();
+        const key = ip + "\n" + grant;
+        const pending = verifying.get(key);
+        if (pending) return pending;
+        const result = verifyGrant(grant, ip).finally(() => verifying.delete(key));
+        verifying.set(key, result);
+        return result;
+    }
+    async function verifyGrant(grant: string, ip: string) {
         const response = await fetch(newApiOrigin + "/api/canvas/introspect", {
-            method: "POST", redirect: "manual", headers: { authorization: "Bearer " + grant },
-            signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+            method: "POST", redirect: "manual", headers: { authorization: "Bearer " + grant, "X-Forwarded-For": ip, "X-Real-IP": ip },
+            signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(5000)]),
         });
         if (!response.ok) {
             await response.body?.cancel();
             if (response.status === 401 || response.status === 403) return null;
+            if (response.status === 429) throw Object.assign(new Error("Canvas authorization is busy."), { status: 429, retryAfter: response.headers.get("retry-after") });
             throw new Error("Canvas authorization service is unavailable.");
         }
         const parsed = grantResponseSchema.safeParse(await response.json());
@@ -187,7 +303,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
         })();
     }
 
-    function storageEvents(res: Response, storage: FsStorage, userId: number, expiresAt: number, grant: string, signal: AbortSignal) {
+    function storageEvents(res: Response, storage: FsStorage, userId: number, expiresAt: number, grant: string, signal: AbortSignal, ip: string) {
         res.set({ "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" });
         res.flushHeaders();
         let checking = false;
@@ -200,7 +316,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
             checking = true;
             try {
                 while (pending !== undefined && !signal.aborted && !res.writableEnded) {
-                    const session = await introspect(grant, signal);
+                    const session = await introspect(grant, signal, ip);
                     if (!session || session.user_id !== userId) return void res.end();
                     const change = pending;
                     pending = undefined;
@@ -237,7 +353,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
         });
         next();
     });
-    app.get("/api/hosted/config", (_req, res) => res.json({ canvasOrigin, dashboardOrigin }));
+    app.get("/api/hosted/config", (_req, res) => res.json({ canvasOrigin, dashboardOrigin, dashboardEntry: options.dashboardEntry }));
     app.get("/health", (_req, res) => res.status(shutdown.signal.aborted ? 503 : 200).json({ ok: !shutdown.signal.aborted }));
     app.use(async (req, res, next) => {
         const pathname = req.path;
@@ -252,6 +368,10 @@ export function createHostedCanvasApp(options: HostedOptions) {
         const grant = req.get("x-canvas-session");
         if (!grant || grant.length > 8192 || !/^[A-Za-z0-9_.-]+$/.test(grant)) return void invalid();
         const signal = AbortSignal.any([shutdown.signal, requestSignal(res)]);
+        const proof = Buffer.from(req.get("x-site-ingress") ?? "");
+        const forwarded = req.get("x-real-ip") ?? "";
+        const trusted = ingress.length >= 32 && proof.length === ingress.length && timingSafeEqual(proof, ingress) && isIP(forwarded) > 0;
+        const ip = trusted ? forwarded : req.socket.remoteAddress ?? "127.0.0.1";
         let lease: Lease | undefined;
         active++;
         const responseClosed = new Promise<void>((resolve) => res.once("close", resolve));
@@ -259,13 +379,22 @@ export function createHostedCanvasApp(options: HostedOptions) {
         signal.addEventListener("abort", cancel, { once: true });
         let userId: number | undefined;
         try {
-            const session = await introspect(grant, signal);
+            const session = await introspect(grant, signal, ip);
             if (signal.aborted) return;
             if (!session) return void invalid();
             userId = session.user_id;
             if (identity) return void res.json({ userId });
             if (model) {
-                try { await relayModel(req, res, newApiOrigin, grant, signal); }
+                try {
+                    const imageRequest = req.method === "POST" && (pathname === "/v1/images/generations" || pathname === "/v1/images/edits");
+                    if (imageRequest) {
+                        if (imageRelayOrigin && !trusted) return void res.sendStatus(403);
+                        lease = await acquire(userId);
+                        const { storage } = await lease.account;
+                        signal.throwIfAborted();
+                        await relayModel(req, res, newApiOrigin, grant, shutdown.signal, { storage, relayOrigin: imageRelayOrigin, ingress: options.ingressSecret, ip });
+                    } else await relayModel(req, res, newApiOrigin, grant, signal);
+                }
                 catch (error) {
                     if (signal.aborted) return;
                     if (res.headersSent) res.destroy();
@@ -278,7 +407,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
             if (signal.aborted) return;
             if (session.expires_at * 1000 <= Date.now()) return void invalid();
             if (pathname === "/api/storage/events" && req.method === "GET") {
-                storageEvents(res, account.storage, userId, session.expires_at, grant, signal);
+                storageEvents(res, account.storage, userId, session.expires_at, grant, signal, ip);
             } else {
                 account.app(req, res, next);
             }
@@ -301,6 +430,11 @@ export function createHostedCanvasApp(options: HostedOptions) {
             return void res.status(400).json({ error: { code: error.code, message: error.message } });
         }
         const status = (error as { status?: number })?.status;
+        if (status === 429) {
+            const seconds = (error as { retryAfter?: string }).retryAfter;
+            if (typeof seconds === "string" && /^\d+$/.test(seconds)) res.set("Retry-After", seconds);
+            return void res.status(429).json({ error: { code: "AUTH_TEMPORARILY_LIMITED" } });
+        }
         res.status(status === 400 || status === 413 ? status : 503).json({ error: { code: "STORAGE_UNAVAILABLE" } });
     });
     return { app, close };

@@ -10,6 +10,7 @@ import { StorageError } from "@infinite-canvas/shared/storage-data";
 import { PluginError } from "@infinite-canvas/shared/plugins";
 import { assetLibraryKey, assetLibrarySchema, defaultAssetFolderId, type StoredAsset, type StoredAssetFolder } from "@infinite-canvas/shared/sync-records";
 import { previewUrlFor } from "@workbench/services/image-storage";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 
 export type Asset = StoredAsset;
 export type AssetKind = Asset["kind"];
@@ -207,7 +208,8 @@ export const useAssetStore = create<AssetStore>()(
             addAsset: (asset) => {
                 assertAssetsLoaded();
                 const now = new Date().toISOString();
-                const id = nanoid();
+                const saved = asset.kind === "image" && "storageKey" in asset.data ? asset.data.storageKey : undefined;
+                const id = isHostedCanvas && saved && /^generated-[a-f\d-]{36}$/.test(saved) ? saved : nanoid();
                 set((state) => ({ assets: [{ ...asset, folderId: asset.folderId ?? defaultAssetFolderId, id, createdAt: now, updatedAt: now } as Asset, ...state.assets] }));
                 return id;
             },

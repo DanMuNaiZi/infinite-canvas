@@ -7,7 +7,7 @@ const dataRoute = /^\/api\/(?:hosted\/me$|(?:storage|assets|storage-inspection)(
 const modelRoute = /^\/v1(?:beta)?\//;
 let session: { signal: AbortSignal; request: typeof fetch } | undefined;
 
-export function beginHostedSession(onClose: () => void) {
+export function beginHostedSession(onClose: () => void, onBusy?: () => void) {
     if (window.parent === window || new URL(dashboardOrigin).origin !== dashboardOrigin) throw new Error("CANVAS_PARENT_REQUIRED");
 
     const lifetime = new AbortController();
@@ -16,6 +16,7 @@ export function beginHostedSession(onClose: () => void) {
     let active: Grant | undefined;
     let renewal: ReturnType<typeof setTimeout>;
     let expiry: ReturnType<typeof setTimeout>;
+    let handshake: ReturnType<typeof setTimeout>;
 
     function close() {
         if (lifetime.signal.aborted) return;
@@ -23,14 +24,30 @@ export function beginHostedSession(onClose: () => void) {
         active = undefined;
         clearTimeout(renewal);
         clearTimeout(expiry);
+        clearTimeout(handshake);
         lifetime.abort();
         ready.reject(lifetime.signal.reason);
         onClose();
     }
 
-    function askParent() {
-        nonce = crypto.randomUUID();
+    function announceReady() {
+        if (!nonce || lifetime.signal.aborted) return;
         window.parent.postMessage({ type: "newapi.canvas.ready", nonce }, dashboardOrigin);
+        handshake = setTimeout(announceReady, 3000);
+    }
+
+    function askParent() {
+        clearTimeout(handshake);
+        nonce = crypto.randomUUID();
+        announceReady();
+    }
+
+    function tryLater(seconds?: number) {
+        clearTimeout(handshake);
+        nonce = undefined;
+        if (!active) onBusy?.();
+        const delay = Number.isFinite(seconds) && seconds! > 0 ? Math.min(seconds! * 1000, 2 ** 31 - 1) : 3000;
+        handshake = setTimeout(askParent, delay);
     }
 
     async function requestWithGrant(grant: Grant, input: RequestInfo | URL, init?: RequestInit) {
@@ -55,7 +72,12 @@ export function beginHostedSession(onClose: () => void) {
         if (event.source !== window.parent || event.origin !== dashboardOrigin || lifetime.signal.aborted) return;
         const message = event.data;
         if (message?.type === "newapi.canvas.logout") { close(); return; }
+        if (message?.type === "newapi.canvas.busy" && nonce && message.nonce === nonce) {
+            tryLater(message.retryAfter);
+            return;
+        }
         if (message?.type !== "newapi.canvas.grant" || !nonce || nonce !== message.nonce) return;
+        clearTimeout(handshake);
         nonce = undefined;
         const { token, userId, expiresAt } = message as Grant;
         if (typeof token !== "string" || !token || !((typeof userId === "number" && Number.isSafeInteger(userId) && userId > 0) || (typeof userId === "string" && userId)) ||
@@ -64,6 +86,11 @@ export function beginHostedSession(onClose: () => void) {
         const grant = { token, userId, expiresAt };
         try {
             const response = await requestWithGrant(grant, "/api/hosted/me");
+            if (response.status === 429 || response.status >= 500) {
+                await response.body?.cancel();
+                tryLater(Number(response.headers.get("retry-after")));
+                return;
+            }
             const user = await response.json();
             const remaining = expiresAt * 1000 - Date.now();
             if (!response.ok || String(user?.userId) !== String(userId) || remaining <= 0) { close(); return; }
@@ -74,7 +101,9 @@ export function beginHostedSession(onClose: () => void) {
             renewal = setTimeout(askParent, remaining * 0.8);
             expiry = setTimeout(close, remaining);
             ready.resolve();
-        } catch { close(); }
+        } catch {
+            if (!lifetime.signal.aborted) tryLater();
+        }
     }
 
     session = {

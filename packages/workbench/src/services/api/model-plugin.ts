@@ -6,6 +6,7 @@ import { createCallScriptSource } from "@infinite-canvas/model-runtime/call-scri
 import { useCallScriptStore } from "@workbench/stores/use-call-script-store";
 import { normalizeLocalProxyUrl, useConfigStore } from "@workbench/stores/use-config-store";
 import { fetchHostedModel, isHostedCanvas } from "@workbench/lib/hosted-session";
+import type { ModelTaskTarget } from "@infinite-canvas/shared/model-http";
 
 import type { ModelCapability } from "@infinite-canvas/shared/models";
 import type { ModelCall, ModelExecutionConfig } from "@infinite-canvas/shared/model-execution";
@@ -55,7 +56,7 @@ export async function runModelCall<T = unknown>(args: RunPluginArgs & { config: 
 }
 
 /** 浏览器读取素材、上传公开链接和识别本地代理的方式。 */
-export function createBrowserScriptHost(signal?: AbortSignal): ScriptHost {
+export function createBrowserScriptHost(signal?: AbortSignal, target?: ModelTaskTarget): ScriptHost {
     const toBlob = async (source: string | Blob) => {
         if (source instanceof Blob) return source;
         try {
@@ -70,7 +71,12 @@ export function createBrowserScriptHost(signal?: AbortSignal): ScriptHost {
     };
     return {
         mapUrl: network.url,
-        fetch: isHostedCanvas ? fetchHostedModel : undefined,
+        fetch: !isHostedCanvas ? undefined : (input, init) => {
+            if (target?.page !== "canvas" || !target.slotId) return fetchHostedModel(input, init);
+            const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+            headers.set("X-Canvas-Image-Target", JSON.stringify([target.projectId, target.nodeId, target.slotId]));
+            return fetchHostedModel(input, { ...init, headers });
+        },
         toBlob,
         toDataUrl: async (source) => {
             if (typeof source === "string" && source.startsWith("data:")) return source;

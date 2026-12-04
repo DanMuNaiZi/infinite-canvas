@@ -1,4 +1,4 @@
-import { beginHostedSession, isHostedCanvas } from "@infinite-canvas/workbench/lib/hosted-session";
+import { beginHostedSession, dashboardOrigin, isHostedCanvas } from "@infinite-canvas/workbench/lib/hosted-session";
 
 const root = document.getElementById("root")!;
 
@@ -28,9 +28,21 @@ async function start() {
     }
 
     const url = new URL(location.href);
-    if (url.searchParams.has("canvasSessionEnded") || window.parent === window) {
-        showStatus("请登录 New API 后，从控制台重新打开无限画布。");
+    if (window.parent === window) {
+        const response = await fetch("/api/hosted/config", { credentials: "omit", cache: "no-store" });
+        if (!response.ok) throw new Error("CANVAS_CONFIG_UNAVAILABLE");
+        const { dashboardEntry } = await response.json();
+        const path = typeof dashboardEntry === "string" && /^\/chat\/\d+$/.test(dashboardEntry) ? dashboardEntry : "/";
+        location.replace(new URL(path, dashboardOrigin));
         return;
+    }
+    if (url.searchParams.has("canvasSessionEnded")) {
+        url.searchParams.delete("canvasSessionEnded");
+        const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+        if (navigation?.type !== "reload") {
+            showStatus("画布会话已结束。", () => location.replace(url));
+            return;
+        }
     }
     for (const key of ["baseUrl", "baseurl", "apiKey", "apikey"]) url.searchParams.delete(key);
     if (url.href !== location.href) history.replaceState(null, "", url);
@@ -49,7 +61,7 @@ async function start() {
             locked.searchParams.set("canvasSessionEnded", "1");
             location.replace(locked);
         }
-    });
+    }, () => showStatus("画布验证服务暂时繁忙，将自动重试。"));
     try {
         await session.ready;
         showStatus("正在加载画布…");

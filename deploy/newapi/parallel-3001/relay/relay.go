@@ -89,6 +89,8 @@ func (m *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Header.Set("Authorization", "Bearer "+values[0])
+	req.Header.Set("X-Real-IP", ip.String())
+	req.Header.Set("X-Forwarded-For", ip.String())
 	check, err := m.client.Do(req)
 	if err != nil {
 		fail(w, 502, "Dashboard unavailable")
@@ -97,7 +99,14 @@ func (m *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var verified grantInfo
 	decodeErr := json.NewDecoder(io.LimitReader(check.Body, 8192)).Decode(&verified)
 	check.Body.Close()
-	if check.StatusCode >= 500 || check.StatusCode == 429 {
+	if check.StatusCode == http.StatusTooManyRequests {
+		if retry := check.Header.Get("Retry-After"); retry != "" {
+			w.Header().Set("Retry-After", retry)
+		}
+		fail(w, http.StatusTooManyRequests, "Dashboard busy")
+		return
+	}
+	if check.StatusCode >= 500 {
 		fail(w, 503, "Dashboard unavailable")
 		return
 	}

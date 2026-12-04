@@ -19,6 +19,9 @@ const hosted = createHostedCanvasApp({
     canvasOrigin: requiredEnv("CANVAS_ORIGIN"),
     dashboardOrigin: requiredEnv("CANVAS_DASHBOARD_ORIGIN"),
     webRoot,
+    ingressSecret: process.env.CANVAS_INGRESS_SECRET,
+    imageRelayOrigin: process.env.CANVAS_PRIMARY_IMAGE_RELAY_URL,
+    dashboardEntry: process.env.CANVAS_DASHBOARD_ENTRY,
 });
 const http = createServer(hosted.app);
 http.listen(port, "0.0.0.0");
