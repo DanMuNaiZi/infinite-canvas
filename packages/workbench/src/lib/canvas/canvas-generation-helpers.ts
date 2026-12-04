@@ -4,6 +4,7 @@ import { ModelExecutionError } from "@infinite-canvas/shared/model-http";
 
 import { canvasMediaReferences } from "@workbench/lib/canvas/canvas-node-factory";
 import { hasNodeMedia } from "@workbench/lib/media-source";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 import type { CanvasNodeGenerationMode } from "@workbench/components/canvas/canvas-node-prompt-panel";
 import type { ImageAngleParams, ReadonlyCanvasNode } from "@infinite-canvas/plugin-sdk";
 import type { ReferenceImage } from "@workbench/types/image";
@@ -108,13 +109,15 @@ export function resetInterruptedGeneration(nodes: CanvasNodeData[], projectId: s
     }
     return current.map<CanvasNodeData>((node) => {
         if (node.metadata?.status !== "loading" || activeNodes.has(node.id)) return node;
+        if (isHostedCanvas && node.type === CanvasNodeType.Image && node.metadata.images?.some((image) => image.status === "loading" && image.hostedPending)) return node;
         const hasResult = (node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) && hasNodeMedia(node);
+        const interrupted = isHostedCanvas && node.type === CanvasNodeType.Image ? "未找到本次结果，请先查看素材库。" : "页面刷新后生成已中断，请重新生成。";
         return {
             ...node, metadata: {
                 ...node.metadata,
                 status: hasResult ? "success" : "error",
-                errorDetails: hasResult ? undefined : "页面刷新后生成已中断，请重新生成。",
-                images: node.metadata.images?.map((image) => (image.status === "loading" ? { ...image, status: "error" as const, errorDetails: "页面刷新后生成已中断，请重新生成。" } : image)),
+                errorDetails: hasResult ? undefined : interrupted,
+                images: node.metadata.images?.map((image) => (image.status === "loading" ? { ...image, status: "error" as const, errorDetails: interrupted } : image)),
                 texts: node.metadata.texts?.map((text) => (text.status === "loading" ? { ...text, status: "error" as const, errorDetails: "页面刷新后生成已中断，请重新生成。" } : text)),
             },
         };

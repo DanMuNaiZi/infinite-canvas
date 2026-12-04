@@ -11,7 +11,7 @@ export function beginHostedSession(onClose: () => void, onBusy?: () => void) {
     if (window.parent === window || new URL(dashboardOrigin).origin !== dashboardOrigin) throw new Error("CANVAS_PARENT_REQUIRED");
 
     const lifetime = new AbortController();
-    const ready = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<string>();
     let nonce: string | undefined;
     let active: Grant | undefined;
     let renewal: ReturnType<typeof setTimeout>;
@@ -100,7 +100,7 @@ export function beginHostedSession(onClose: () => void, onBusy?: () => void) {
             clearTimeout(expiry);
             renewal = setTimeout(askParent, remaining * 0.8);
             expiry = setTimeout(close, remaining);
-            ready.resolve();
+            ready.resolve(String(userId));
         } catch {
             if (!lifetime.signal.aborted) tryLater();
         }

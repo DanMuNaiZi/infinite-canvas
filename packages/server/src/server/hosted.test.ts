@@ -127,6 +127,30 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     assert.equal(revived.status, "success");
     assert.equal(revived.storageKey, library.value.state.assets[0].data.storageKey);
     assert.equal(revived.images[0].storageKey, revived.storageKey);
+    // An older tab can save its pending snapshot after the paid result was committed.
+    const stale = structuredClone(pendingProject);
+    stale.title = "An intervening user edit";
+    assert.equal((await call("/api/storage/projects/paid", "alice-second", {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ value: stale, clientId: "other-tab" }),
+    })).status, 200);
+    const reopened = (await (await call("/api/storage/projects/paid", "alice")).json()).value;
+    assert.equal(reopened.title, stale.title);
+    assert.equal(reopened.nodes[0].metadata.images[0].storageKey, revived.storageKey);
+    assert.equal(reopened.nodes[0].metadata.images[0].status, "success");
+    // A fast upstream can complete while the browser's first project PUT is in flight.
+    const late = structuredClone(pendingProject);
+    late.id = "saved-later";
+    const early = await call("/v1/images/generations", "alice", { method: "POST", headers: { "X-Canvas-Image-Target": '["saved-later","node","slot"]' } });
+    const earlyUrl = (await early.json()).data[0].url as string;
+    const saveLate = (value: typeof late) => call("/api/storage/projects/saved-later", "alice", {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ value, clientId: "late" }),
+    });
+    assert.equal((await saveLate(late)).status, 200);
+    const afterLate = (await (await call("/api/storage/projects/saved-later", "alice-second")).json()).value;
+    assert.equal(afterLate.nodes[0].metadata.storageKey, earlyUrl.split("/").at(-1));
+    late.nodes = [];
+    assert.equal((await saveLate(late)).status, 200);
+    assert.deepEqual((await (await call("/api/storage/projects/saved-later", "alice")).json()).value.nodes, []);
     assert.equal((await (await call("/api/storage/projects/paid", "bob")).json()).value.nodes[0].metadata.status, "loading");
     assert.match((await call("/assets/workbench-aB12_xZ9.js", "")).headers.get("cache-control") ?? "", /immutable/);
     for (const url of ["/canvas", "/api/hosted/me", "/api/assets/images/workbench-aB12_xZ9.js", "/assets/missing-aB12_xZ9.js"]) {

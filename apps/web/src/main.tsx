@@ -63,15 +63,22 @@ async function start() {
         }
     }, () => showStatus("画布验证服务暂时繁忙，将自动重试。"));
     try {
-        await session.ready;
+        const userId = await session.ready;
         showStatus("正在加载画布…");
+        const resumeKey = "canvas:last-project:" + userId;
+        if (location.pathname === "/canvas" || location.pathname === "/canvas/") {
+            try {
+                const last = sessionStorage.getItem(resumeKey);
+                if (last && /^[\w-]{1,128}$/.test(last)) history.replaceState(null, "", "/canvas/" + last);
+            } catch { /* The server library still works when browser storage is disabled. */ }
+        }
         const { startHosted } = await import("@infinite-canvas/workbench/startup/hosted");
         session.signal.throwIfAborted();
         await startHosted();
         session.signal.throwIfAborted();
         const { mountApp } = await import("./bootstrap");
         session.signal.throwIfAborted();
-        unmount = mountApp();
+        unmount = mountApp(resumeKey);
     } catch (error) {
         if (!session.signal.aborted) throw error;
     }

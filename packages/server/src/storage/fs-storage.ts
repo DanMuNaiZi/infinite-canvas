@@ -25,6 +25,7 @@ const directories: Record<string, string> = {
     projects: "projects", works: "works", library: "library", scripts: "scripts", state: "state", preferences: "preferences",
     imageRecords: "records/image", videoRecords: "records/video", audioRecords: "records/audio", agentRecords: "records/agent", chats: "chats",
     images: "assets/images", previews: "assets/previews", media: "assets/media", privateChannels: "private/channels", privateConfig: "private/config", task: "private/task",
+    generatedImages: "private/generated-images",
 };
 export const publicStorageCollections = ["projects", "works", "library", "scripts", "state", "preferences", "imageRecords", "videoRecords", "audioRecords", "agentRecords", "chats", "images", "previews", "media"] as const;
 const binaryDirectories = ["assets/images", "assets/previews", "assets/media"];
@@ -65,9 +66,9 @@ export class FsStorage {
     private queue: Promise<unknown> = Promise.resolve();
     private listeners = new Set<(event: StorageChange) => void>();
     private closing = false;
-    private constructor(readonly directory: string, private readonly lock: FileHandle) {}
+    private constructor(readonly directory: string, private readonly lock: FileHandle, private readonly hosted: boolean) {}
 
-    static async open(directory: string) {
+    static async open(directory: string, hosted = false) {
         await mkdir(directory, { recursive: true, mode: 0o700 });
         const lock = await open(path.join(directory, ".canvas.lock"), "a+", 0o600);
         try {
@@ -80,7 +81,7 @@ export class FsStorage {
                 if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
                 await writeFile(manifest, JSON.stringify({ schemaVersion: 1, id: randomUUID() }, null, 2), { mode: 0o600 });
             }
-            return new FsStorage(directory, lock);
+            return new FsStorage(directory, lock, hosted);
         } catch (error) {
             await lock.close();
             throw error;
@@ -102,12 +103,66 @@ export class FsStorage {
         return binaryFile(this.recordPath(collection, key).slice(0, -5), mime);
     }
 
-    read<T = unknown>(collection: string, key: string) {
-        return readDiskJson<StorageRecord<T>>(this.recordPath(collection, key));
+    private activeGenerations = new Map<string, number>();
+
+    trackImageGeneration(target: [string, string, string]) {
+        const key = JSON.stringify(target);
+        this.activeGenerations.set(key, (this.activeGenerations.get(key) ?? 0) + 1);
+        return () => {
+            const left = (this.activeGenerations.get(key) ?? 1) - 1;
+            if (left) this.activeGenerations.set(key, left);
+            else this.activeGenerations.delete(key);
+            this.notify("projects", target[0], "canvas-generation");
+        };
+    }
+
+    private async restoreGeneratedImages(document: CanvasDocument, reading = false) {
+        if (!document.nodes.some((node) => node.type === "image" && node.metadata?.images?.length)) return;
+        const receipts = await readDiskJson<StorageRecord<{ nodeId: string; image: CanvasNodeImage }[]>>(this.recordPath("generatedImages", document.id));
+        for (const node of document.nodes) {
+            const m = node.metadata;
+            if (node.type !== "image" || !m?.images?.length) continue;
+            for (const slot of m.images) {
+                delete slot.hostedPending;
+                const pending = this.activeGenerations.has(JSON.stringify([document.id, node.id, slot.id]));
+                if (pending && reading && slot.status === "loading") slot.hostedPending = true;
+                if (slot.status === "success" || slot.storageKey || slot.content) continue;
+                if (slot.status !== "loading" && slot.errorDetails !== "页面刷新后生成已中断，请重新生成。"
+                    && slot.errorDetails !== "未找到本次结果，请先查看素材库。") continue;
+                const result = receipts?.value?.find((r) => r.nodeId === node.id && r.image.id === slot.id)?.image;
+                if (result) {
+                    Object.assign(slot, result);
+                    delete slot.errorDetails;
+                    delete slot.hostedPending;
+                    if (!m.primaryImageId || m.primaryImageId === slot.id || !m.images.some((item) => item.id === m.primaryImageId)) {
+                        Object.assign(m, { primaryImageId: slot.id, content: slot.content, storageKey: slot.storageKey,
+                            naturalWidth: slot.naturalWidth, naturalHeight: slot.naturalHeight, mimeType: slot.mimeType, bytes: slot.bytes });
+                    }
+                    if (!m.images.some((item) => item.status === "loading")) { m.status = "success"; delete m.errorDetails; }
+                } else if (!pending && m.status === "success" && m.storageKey?.startsWith("generated-") && m.primaryImageId &&
+                    m.images.length === 1 && m.primaryImageId !== slot.id && slot.status === "error") {
+                    // Earlier whole-node retries saved the primary resource with a fresh
+                    // ID while leaving the single failed slot under the previous ID.
+                    Object.assign(slot, { id: m.primaryImageId, status: "success", storageKey: m.storageKey, content: m.content ?? "",
+                        naturalWidth: m.naturalWidth ?? 0, naturalHeight: m.naturalHeight ?? 0, bytes: m.bytes ?? 0, mimeType: m.mimeType ?? "" });
+                    delete slot.errorDetails;
+                }
+            }
+        }
+    }
+
+    async read<T = unknown>(collection: string, key: string) {
+        const record = await readDiskJson<StorageRecord<T>>(this.recordPath(collection, key));
+        if (this.hosted && collection === "projects" && record?.value) await this.restoreGeneratedImages(record.value as unknown as CanvasDocument, true);
+        return record;
     }
 
     async list(collection: string) {
-        return (await readRows(this.collectionPath(collection))).map(({ row }) => row);
+        const records = (await readRows(this.collectionPath(collection))).map(({ row }) => row);
+        if (this.hosted && collection === "projects") {
+            await Promise.all(records.map((r) => r.value && this.restoreGeneratedImages(r.value as CanvasDocument, true)));
+        }
+        return records;
     }
 
     async inspectEntries(collection: string) {
@@ -208,7 +263,13 @@ export class FsStorage {
     }
 
     private async replace(collection: string, record: StorageRecord, clientId: string) {
+        if (this.hosted && collection === "projects" && record.value) {
+            await this.restoreGeneratedImages(record.value as CanvasDocument);
+        }
         await writeDiskJson(this.recordPath(collection, record.key), record);
+        if (this.hosted && collection === "projects" && record.value === null) {
+            await rm(this.recordPath("generatedImages", record.key), { force: true });
+        }
         this.notify(collection, record.key, clientId);
         return record;
     }
@@ -368,17 +429,11 @@ export class FsStorage {
         return this.commit(async () => {
             const record = await this.read<CanvasDocument>("projects", projectId);
             const document = record?.value;
-            const node = document?.nodes.find((item) => item.id === nodeId && item.type === "image");
-            const metadata = node?.metadata;
-            const slot = metadata?.images?.find((item) => item.id === image.id);
-            if (!record || !document || !metadata || !slot || slot.status !== "loading") return;
-            Object.assign(slot, image);
-            delete slot.errorDetails;
-            if (!metadata.primaryImageId || metadata.primaryImageId === image.id) {
-                Object.assign(metadata, { primaryImageId: image.id, content: image.content, storageKey: image.storageKey,
-                    naturalWidth: image.naturalWidth, naturalHeight: image.naturalHeight, mimeType: image.mimeType, bytes: image.bytes });
-            }
-            if (!metadata.images?.some((item) => item.status === "loading")) metadata.status = "success";
+            if (record && !document) return;
+            const previous = await this.read<{ nodeId: string; image: CanvasNodeImage }[]>("generatedImages", projectId);
+            const saved = (previous?.value ?? []).filter((entry) => entry.nodeId !== nodeId || entry.image.id !== image.id);
+            await writeDiskJson(this.recordPath("generatedImages", projectId), { key: projectId, value: [...saved, { nodeId, image }] });
+            if (!record || !document || !document.nodes.some((n) => n.id === nodeId && n.metadata?.images?.some((s) => s.id === image.id))) return;
             document.updatedAt = new Date().toISOString();
             await this.replace("projects", { ...record, value: serializeCanvasDocument(document) }, "canvas-generation");
         });

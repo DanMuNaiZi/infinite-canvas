@@ -148,8 +148,22 @@ async function saveImageResponse(response: globalThis.Response, res: Response, s
     }
 }
 
+function imageTarget(req: Request): [string, string, string] | undefined {
+    let target: [string, string, string] | undefined;
+    const raw = req.get("X-Canvas-Image-Target");
+    if (raw && raw.length <= 400) {
+        try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed) && parsed.length === 3 && parsed.every((id) => typeof id === "string" && /^[\w-]{1,128}$/.test(id))) {
+                target = [parsed[0], parsed[1], parsed[2]];
+            }
+        } catch { /* A standalone generation can still be saved to the library. */ }
+    }
+    return target;
+}
+
 async function relayModel(req: Request, res: Response, newApiOrigin: string, grant: string, signal: AbortSignal,
-    image?: { storage: FsStorage; relayOrigin?: string; ingress?: string; ip: string }) {
+    image?: { storage: FsStorage; relayOrigin?: string; ingress?: string; ip: string; target?: [string, string, string] }) {
     if (!["GET", "HEAD", "POST", "DELETE", "PUT", "PATCH"].includes(req.method)) {
         return void res.sendStatus(405);
     }
@@ -193,17 +207,7 @@ async function relayModel(req: Request, res: Response, newApiOrigin: string, gra
     }
     if (!response.body) return void res.end();
     if (image && response.ok && response.headers.get("content-type")?.toLowerCase().includes("application/json")) {
-        let target: [string, string, string] | undefined;
-        const raw = req.get("X-Canvas-Image-Target");
-        if (raw && raw.length <= 400) {
-            try {
-                const parsed = JSON.parse(raw);
-                if (Array.isArray(parsed) && parsed.length === 3 && parsed.every((id) => typeof id === "string" && /^[\w-]{1,128}$/.test(id))) {
-                    target = [parsed[0], parsed[1], parsed[2]];
-                }
-            } catch { /* A standalone generation can still be saved to the library. */ }
-        }
-        return saveImageResponse(response, res, image.storage, target);
+        return saveImageResponse(response, res, image.storage, image.target);
     }
     if (response.headers.get("content-type")?.includes("text/event-stream")) {
         res.set("X-Accel-Buffering", "no").flushHeaders();
@@ -283,7 +287,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
             const account = (async () => {
                 mkdirSync(directory, { mode: 0o700, recursive: true });
                 if (realpathSync(directory) !== directory) throw new StorageError("STORAGE_UNAVAILABLE");
-                const storage = await FsStorage.open(directory);
+                const storage = await FsStorage.open(directory, true);
                 try { return { storage, app: accountApp(storage, canvasOrigin) }; }
                 catch (error) { await storage.close(); throw error; }
             })();
@@ -392,7 +396,11 @@ export function createHostedCanvasApp(options: HostedOptions) {
                         lease = await acquire(userId);
                         const { storage } = await lease.account;
                         signal.throwIfAborted();
-                        await relayModel(req, res, newApiOrigin, grant, shutdown.signal, { storage, relayOrigin: imageRelayOrigin, ingress: options.ingressSecret, ip });
+                        const target = imageTarget(req);
+                        const finish = target && storage.trackImageGeneration(target);
+                        try {
+                            await relayModel(req, res, newApiOrigin, grant, shutdown.signal, { storage, relayOrigin: imageRelayOrigin, ingress: options.ingressSecret, ip, target });
+                        } finally { finish?.(); }
                     } else await relayModel(req, res, newApiOrigin, grant, signal);
                 }
                 catch (error) {

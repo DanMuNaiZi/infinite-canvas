@@ -12,7 +12,7 @@ import { NavigationContext } from "@infinite-canvas/workbench/constant/navigatio
 import { navigationTools } from "./navigation";
 import { isHostedCanvas } from "@infinite-canvas/workbench/lib/hosted-session";
 
-export function mountApp() {
+export function mountApp(resumeKey?: string) {
     if (!isHostedCanvas) initAnalytics();
     document.body.style.fontFamily = '"SF Pro Display","SF Pro Text","PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif';
 
@@ -29,5 +29,16 @@ export function mountApp() {
             </NavigationContext.Provider>
         </React.StrictMode>,
     );
-    return () => { root.unmount(); router.dispose(); };
+    const rememberProject = () => {
+        if (!resumeKey) return;
+        const path = router.state.location.pathname;
+        const id = /^\/canvas\/([\w-]{1,128})\/?$/.exec(path)?.[1];
+        try {
+            if (id) sessionStorage.setItem(resumeKey, id);
+            else if (path === "/canvas" || path === "/canvas/") sessionStorage.removeItem(resumeKey);
+        } catch { /* Storage is optional. */ }
+    };
+    rememberProject();
+    const unsubscribe = resumeKey ? router.subscribe(rememberProject) : undefined;
+    return () => { unsubscribe?.(); root.unmount(); router.dispose(); };
 }

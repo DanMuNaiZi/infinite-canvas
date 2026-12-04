@@ -1,6 +1,7 @@
 import { network } from "@workbench/services/network/runtime";
 import { storedAssetFromUrl } from "@workbench/lib/media-source";
 import { storage } from "@workbench/services/storage/runtime";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 import { PluginError } from "@infinite-canvas/shared/plugins";
 import { nanoid } from "nanoid";
 import { createImageThumbnail } from "@workbench/lib/image-thumbnail";
@@ -15,6 +16,10 @@ export type UploadedImage = {
 };
 
 const previewUrls = new Map<string, string>();
+const previewReads = new Map<string, Promise<string | undefined>>();
+const imageReads = new Map<string, Promise<Blob | null>>();
+let lastGenerated: { key: string; blob: Blob } | undefined;
+let unsubscribeImages: (() => void) | undefined;
 const previewListeners = new Set<() => void>();
 let previewRevision = 0;
 const IMAGE_DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
@@ -29,7 +34,7 @@ export async function readImageBlob(storageKey: string | undefined, url: string 
     throwIfAborted(options?.signal);
     if (!storageKey && !url) throw new PluginError("PLUGIN_NOT_FOUND");
     let blob: Blob | null;
-    try { blob = storageKey ? await storage.images.getItem<Blob>(storageKey) : await fetchImageBlob(url!, options); }
+    try { blob = storageKey ? await getImageBlob(storageKey) : await fetchImageBlob(url!, options); }
     finally { throwIfAborted(options?.signal); }
     if (!blob) throw new PluginError("PLUGIN_NOT_FOUND");
     return blob;
@@ -150,8 +155,24 @@ function throwIfAborted(signal?: AbortSignal) {
     if (signal?.aborted) throw abortReason(signal);
 }
 
-export async function getImageBlob(storageKey: string) {
-    return storage.images.getItem<Blob>(storageKey);
+export function getImageBlob(storageKey: string) {
+    const archive = isHostedCanvas && storageKey.startsWith("generated-");
+    if (archive && !unsubscribeImages) {
+        unsubscribeImages = storage.images.subscribe?.((key) => {
+            if (!key || key === lastGenerated?.key) lastGenerated = undefined;
+            if (key) imageReads.delete(key);
+            else imageReads.clear();
+        });
+    }
+    if (archive && lastGenerated?.key === storageKey) return Promise.resolve(lastGenerated.blob);
+    const pending = imageReads.get(storageKey);
+    if (pending) return pending;
+    const read = storage.images.getItem<Blob>(storageKey).then((blob) => {
+        if (archive && blob && imageReads.get(storageKey) === read) lastGenerated = { key: storageKey, blob };
+        return blob;
+    }).finally(() => { if (imageReads.get(storageKey) === read) imageReads.delete(storageKey); });
+    imageReads.set(storageKey, read);
+    return read;
 }
 
 export function previewUrlFor(storageKey?: string) {
@@ -177,9 +198,17 @@ export async function loadImagePreview(storageKey?: string) {
     if (!storageKey) return undefined;
     const cached = previewUrls.get(storageKey);
     if (cached) return cached;
+    const pending = previewReads.get(storageKey);
+    if (pending) return pending;
+    const read = readOrCreatePreview(storageKey).finally(() => previewReads.delete(storageKey));
+    previewReads.set(storageKey, read);
+    return read;
+}
+
+async function readOrCreatePreview(storageKey: string) {
     let preview = await storage.previews.getItem<Blob>(storageKey);
     if (!preview) {
-        const original = await storage.images.getItem<Blob>(storageKey);
+        const original = await getImageBlob(storageKey);
         preview = original && await createImageThumbnail(original).catch(() => undefined) || null;
         if (!preview) return undefined;
         await storage.previews.setItem(storageKey, preview);
