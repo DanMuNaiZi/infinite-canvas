@@ -1,4 +1,4 @@
-name: Publish parallel account canvas on 3001
+name: Publish hosted account canvas
 
 on:
   push:
@@ -14,9 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       IMAGE: ghcr.io/danmunaizi/infinite-canvas
-      DASHBOARD: https://www.aaawinn.xyz:3001
-      MAIN_DASHBOARD: https://aaawinn.xyz
-      CANVAS: https://aaawinn.xyz:3001
+      DASHBOARD: https://aaawinn.xyz
+      CANVAS: https://www.aaawinn.xyz
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,7 +43,6 @@ jobs:
           set -euo pipefail
           id=$(docker run -d -p 127.0.0.1::3000 \
             -e "CANVAS_DASHBOARD_ORIGIN=$DASHBOARD" -e "CANVAS_ORIGIN=$CANVAS" \
-            -e "CANVAS_ADDITIONAL_DASHBOARD_ORIGINS=$MAIN_DASHBOARD" \
             -e CANVAS_NEW_API_URL=http://new-api:3000 "$IMAGE:sha-$GITHUB_SHA")
           trap 'docker rm -f "$id" >/dev/null' EXIT
           endpoint="http://$(docker port "$id" 3000/tcp)"
@@ -54,7 +52,7 @@ jobs:
           fi
           jq -e '.ok == true' "$RUNNER_TEMP/canvas-health.json"
           curl -fsS "$endpoint/api/hosted/config" | jq -e --arg site "$DASHBOARD" --arg origin "$CANVAS" '.dashboardOrigin == $site and .canvasOrigin == $origin'
-          curl -fsS -D - -o /dev/null "$endpoint/canvas" | grep -Fi "frame-ancestors $DASHBOARD $MAIN_DASHBOARD;"
+          curl -fsS -D - -o /dev/null "$endpoint/canvas" | grep -Fi "frame-ancestors $DASHBOARD;"
           test "$(curl -sS -o /dev/null -w '%{http_code}' "$endpoint/api/hosted/me")" = 401
       - uses: docker/login-action@v3
         with:

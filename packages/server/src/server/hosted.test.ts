@@ -35,6 +35,7 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     await mkdir(path.join(webRoot, "assets"));
     await writeFile(path.join(webRoot, "assets", "workbench-aB12_xZ9.js"), "/* public application code */");
     const issuedFormat = "canvas_grant_header.payload.signature";
+    const ingressSecret = "canvas-test-ingress-only-12345678901234567890";
     const grants = new Map<string, number>([["alice", 7], ["alice-second", 7], ["bob", 22], ["expired", 22], [issuedFormat, 7]]);
     let upstreamStream: ServerResponse | undefined;
     let busy = false;
@@ -87,7 +88,7 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     const open = async () => {
         const hosted = createHostedCanvasApp({
             dataDir, webRoot, newApiOrigin: gateway.base, canvasOrigin, dashboardOrigin,
-            additionalDashboardOrigins: [mainDashboardOrigin],
+            additionalDashboardOrigins: [mainDashboardOrigin], ingressSecret,
         });
         const http = await listen(hosted.app);
         const close = async () => {
@@ -270,13 +271,21 @@ test("hosted Canvas isolates account data and relays models using its own grant"
         headers: {
             "content-type": "application/json", authorization: "Bearer untrusted", cookie: "secret=yes",
             "x-canvas-grant": "bob", "x-api-key": "untrusted", "x-goog-api-key": "untrusted",
+            "x-site-ingress": ingressSecret, "x-real-ip": "203.0.113.7", "x-forwarded-for": "203.0.113.8",
         },
     });
     const forwarded = await response.json();
     assert.equal(forwarded.url, "/v1beta/models/gpt:streamGenerateContent?alt=sse");
     assert.equal(forwarded.headers["x-canvas-grant"], "alice");
+    assert.equal(forwarded.headers["x-real-ip"], "203.0.113.7");
+    assert.equal(forwarded.headers["x-forwarded-for"], "203.0.113.7");
+    assert.equal(forwarded.headers["x-site-ingress"], undefined);
     for (const name of ["authorization", "cookie", "x-api-key", "x-goog-api-key", "x-canvas-session"]) assert.equal(forwarded.headers[name], undefined);
     assert.deepEqual(JSON.parse(forwarded.body), { model: "gpt", stream: true });
+    const unchecked = await (await call("/v1beta/models/fixtures", "alice", {
+        headers: { "x-real-ip": "203.0.113.7", "x-forwarded-for": "203.0.113.8" },
+    })).json();
+    assert.equal(unchecked.headers["x-forwarded-for"], "127.0.0.1");
     assert.equal((await call("/v1/redirect", "alice")).status, 502);
     const modelStream = await call("/v1/stream", "alice", { signal: AbortSignal.timeout(5000) });
     const modelEvents = modelStream.body!.getReader();

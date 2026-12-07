@@ -172,8 +172,8 @@ function imageTarget(req: Request): [string, string, string] | undefined {
     return target;
 }
 
-async function relayModel(req: Request, res: Response, newApiOrigin: string, grant: string, signal: AbortSignal,
-    image?: { storage: FsStorage; relayOrigin?: string; ingress?: string; ip: string; target?: [string, string, string] }) {
+async function relayModel(req: Request, res: Response, newApiOrigin: string, grant: string, ip: string, signal: AbortSignal,
+    image?: { storage: FsStorage; relayOrigin?: string; ingress?: string; target?: [string, string, string] }) {
     if (!["GET", "HEAD", "POST", "DELETE", "PUT", "PATCH"].includes(req.method)) {
         return void res.sendStatus(405);
     }
@@ -189,12 +189,11 @@ async function relayModel(req: Request, res: Response, newApiOrigin: string, gra
     for (const name of [...target.searchParams.keys()]) {
         if (!["alt", "pageSize", "pageToken"].includes(name)) target.searchParams.delete(name);
     }
-    const headers = new Headers({ "x-canvas-grant": grant });
+    const headers = new Headers({ "x-canvas-grant": grant, "X-Forwarded-For": ip, "X-Real-IP": ip });
     if (image?.relayOrigin) {
         headers.delete("x-canvas-grant");
         headers.set("X-Canvas-Session", grant);
         headers.set("X-Site-Ingress", image.ingress!);
-        headers.set("X-Real-IP", image.ip);
     }
     for (const name of ["accept", "content-type", "anthropic-version", "anthropic-beta", "openai-beta"]) {
         const value = req.get(name);
@@ -413,9 +412,9 @@ export function createHostedCanvasApp(options: HostedOptions) {
                         const target = imageTarget(req);
                         const finish = target && storage.trackImageGeneration(target);
                         try {
-                            await relayModel(req, res, newApiOrigin, grant, shutdown.signal, { storage, relayOrigin: imageRelayOrigin, ingress: options.ingressSecret, ip, target });
+                            await relayModel(req, res, newApiOrigin, grant, ip, shutdown.signal, { storage, relayOrigin: imageRelayOrigin, ingress: options.ingressSecret, target });
                         } finally { finish?.(); }
-                    } else await relayModel(req, res, newApiOrigin, grant, signal);
+                    } else await relayModel(req, res, newApiOrigin, grant, ip, signal);
                 }
                 catch (error) {
                     if (signal.aborted) return;

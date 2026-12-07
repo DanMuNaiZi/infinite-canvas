@@ -32,9 +32,10 @@ async function start() {
     if (window.parent === window) {
         const response = await fetch("/api/hosted/config", { credentials: "omit", cache: "no-store" });
         if (!response.ok) throw new Error("CANVAS_CONFIG_UNAVAILABLE");
-        const { dashboardEntry } = await response.json();
+        const { dashboardEntry, dashboardOrigin: configuredDashboardOrigin } = await response.json();
         const path = typeof dashboardEntry === "string" && /^\/chat\/\d+$/.test(dashboardEntry) ? dashboardEntry : "/";
-        location.replace(new URL(path, dashboardOrigin));
+        const parentOrigin = CANVAS_DASHBOARD_ORIGINS?.includes(configuredDashboardOrigin) ? configuredDashboardOrigin : dashboardOrigin;
+        location.replace(new URL(path, parentOrigin));
         return;
     }
     if (url.searchParams.has("canvasSessionEnded")) {
