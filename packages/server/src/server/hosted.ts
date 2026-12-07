@@ -20,6 +20,7 @@ type HostedOptions = {
     newApiOrigin: string;
     canvasOrigin: string;
     dashboardOrigin: string;
+    additionalDashboardOrigins?: string[];
     webRoot: string;
     imageRelayOrigin?: string;
     ingressSecret?: string;
@@ -37,7 +38,8 @@ const grantResponseSchema = z.object({
 
 function httpOrigin(value: string) {
     const url = new URL(value);
-    if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.href !== url.origin + "/") {
+    if (!["https:", "http:"].includes(url.protocol) || url.username || url.password ||
+        url.href !== url.origin + "/" || !/^[a-z0-9.\[\]:_-]+$/i.test(url.host)) {
         throw new Error("Canvas origin settings must be HTTP or HTTPS origins.");
     }
     return url.origin;
@@ -230,6 +232,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
     const newApiOrigin = httpOrigin(options.newApiOrigin);
     const canvasOrigin = httpOrigin(options.canvasOrigin);
     const dashboardOrigin = httpOrigin(options.dashboardOrigin);
+    const dashboardOrigins = [...new Set([dashboardOrigin, ...(options.additionalDashboardOrigins ?? []).map(httpOrigin)])];
     const imageRelayOrigin = options.imageRelayOrigin ? httpOrigin(options.imageRelayOrigin) : undefined;
     const ingress = Buffer.from(options.ingressSecret ?? "");
     if (imageRelayOrigin && ingress.length < 32) throw new Error("The primary image relay requires a trusted ingress secret.");
@@ -359,11 +362,14 @@ export function createHostedCanvasApp(options: HostedOptions) {
     app.use((_req, res, next) => {
         res.set({
             "Cache-Control": "private, no-store",
-            "Content-Security-Policy": "frame-ancestors " + dashboardOrigin + "; object-src 'none'; base-uri 'none'",
+            "Content-Security-Policy": "frame-ancestors " + dashboardOrigins.join(" ") + "; object-src 'none'; base-uri 'none'",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
         });
         next();
+    });
+    app.get("/config.js", (_req, res) => {
+        res.type("application/javascript").send("window.__RUNTIME_CONFIG__ = " + JSON.stringify({ CANVAS_DASHBOARD_ORIGINS: dashboardOrigins }) + ";");
     });
     app.get("/api/hosted/config", (_req, res) => res.json({ canvasOrigin, dashboardOrigin, dashboardEntry: options.dashboardEntry }));
     app.get("/health", (_req, res) => res.status(shutdown.signal.aborted ? 503 : 200).json({ ok: !shutdown.signal.aborted }));

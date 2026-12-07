@@ -9,6 +9,7 @@ import { createHostedCanvasApp } from "./hosted.js";
 
 const canvasOrigin = "https://canvas.example.test";
 const dashboardOrigin = "https://dashboard.example.test";
+const mainDashboardOrigin = "https://production.example.test";
 
 async function listen(handler: RequestListener) {
     const server = createServer(handler);
@@ -79,8 +80,15 @@ test("hosted Canvas isolates account data and relays models using its own grant"
         await gateway.close();
         await rm(root, { recursive: true, force: true });
     });
+    assert.throws(() => createHostedCanvasApp({
+        dataDir, webRoot, newApiOrigin: gateway.base, canvasOrigin, dashboardOrigin,
+        additionalDashboardOrigins: ["https://*.example.test"],
+    }), /Canvas origin settings/);
     const open = async () => {
-        const hosted = createHostedCanvasApp({ dataDir, webRoot, newApiOrigin: gateway.base, canvasOrigin, dashboardOrigin });
+        const hosted = createHostedCanvasApp({
+            dataDir, webRoot, newApiOrigin: gateway.base, canvasOrigin, dashboardOrigin,
+            additionalDashboardOrigins: [mainDashboardOrigin],
+        });
         const http = await listen(hosted.app);
         const close = async () => {
             await hosted.close();
@@ -194,7 +202,12 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     assert.equal(await (await call("/canvas", "")).text(), "canvas web");
     assert.equal(await (await call("/canvas/project-alice", "")).text(), "canvas web");
     assert.deepEqual(await (await call("/api/hosted/me", issuedFormat)).json(), { userId: 7 });
-    assert.match((await call("/", "")).headers.get("content-security-policy") ?? "", /frame-ancestors https:\/\/dashboard\.example\.test/);
+    assert.equal((await call("/canvas", "")).headers.get("content-security-policy"),
+        "frame-ancestors " + dashboardOrigin + " " + mainDashboardOrigin + "; object-src 'none'; base-uri 'none'");
+    const browserConfig = await call("/config.js", "");
+    assert.match(browserConfig.headers.get("content-type") ?? "", /javascript/);
+    assert.equal(await browserConfig.text(),
+        "window.__RUNTIME_CONFIG__ = " + JSON.stringify({ CANVAS_DASHBOARD_ORIGINS: [dashboardOrigin, mainDashboardOrigin] }) + ";");
     assert.equal((await call("/api/hosted/me", "", { headers: { authorization: "Bearer alice" } })).status, 401);
     assert.equal((await call("/api/hosted/me", "expired")).headers.get("x-canvas-session-invalid"), "1");
     assert.equal((await call("/api/hosted/me", "alice", { headers: { origin: "https://other.example.test" } })).status, 403);

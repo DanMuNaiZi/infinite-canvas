@@ -1,6 +1,7 @@
 export type StorageMode = "browser" | "server";
 
 export type RuntimeConfig = {
+    CANVAS_DASHBOARD_ORIGINS?: string[];
     /**
      * Google Analytics 4 的衡量 ID。
      */

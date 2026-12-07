@@ -18,6 +18,7 @@ const hosted = createHostedCanvasApp({
     newApiOrigin: requiredEnv("CANVAS_NEW_API_URL"),
     canvasOrigin: requiredEnv("CANVAS_ORIGIN"),
     dashboardOrigin: requiredEnv("CANVAS_DASHBOARD_ORIGIN"),
+    additionalDashboardOrigins: process.env.CANVAS_ADDITIONAL_DASHBOARD_ORIGINS?.split(",").map((origin) => origin.trim()).filter(Boolean),
     webRoot,
     ingressSecret: process.env.CANVAS_INGRESS_SECRET,
     imageRelayOrigin: process.env.CANVAS_PRIMARY_IMAGE_RELAY_URL,

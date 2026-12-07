@@ -1,4 +1,5 @@
 import { beginHostedSession, dashboardOrigin, isHostedCanvas } from "@infinite-canvas/workbench/lib/hosted-session";
+import { CANVAS_DASHBOARD_ORIGINS } from "./constant/runtime-config";
 
 const root = document.getElementById("root")!;
 
@@ -52,7 +53,7 @@ async function start() {
     let leaving = false;
     window.addEventListener("pagehide", () => { leaving = true; }, { once: true });
     window.addEventListener("pageshow", (event) => { if (event.persisted) location.reload(); });
-    const session = beginHostedSession(() => {
+    const session = beginHostedSession(CANVAS_DASHBOARD_ORIGINS ?? [dashboardOrigin], () => {
         unmount?.();
         showStatus("会话已结束，请从控制台重新打开无限画布。");
         if (!leaving) {

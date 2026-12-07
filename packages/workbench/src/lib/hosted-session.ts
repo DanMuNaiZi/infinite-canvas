@@ -7,8 +7,10 @@ const dataRoute = /^\/api\/(?:hosted\/me$|(?:storage|assets|storage-inspection)(
 const modelRoute = /^\/v1(?:beta)?\//;
 let session: { signal: AbortSignal; request: typeof fetch } | undefined;
 
-export function beginHostedSession(onClose: () => void, onBusy?: () => void) {
-    if (window.parent === window || new URL(dashboardOrigin).origin !== dashboardOrigin) throw new Error("CANVAS_PARENT_REQUIRED");
+export function beginHostedSession(dashboardOrigins: readonly string[], onClose: () => void, onBusy?: () => void) {
+    if (window.parent === window || !dashboardOrigins.length || dashboardOrigins.some((origin) => new URL(origin).origin !== origin)) {
+        throw new Error("CANVAS_PARENT_REQUIRED");
+    }
 
     const lifetime = new AbortController();
     const ready = Promise.withResolvers<string>();
@@ -32,7 +34,9 @@ export function beginHostedSession(onClose: () => void, onBusy?: () => void) {
 
     function announceReady() {
         if (!nonce || lifetime.signal.aborted) return;
-        window.parent.postMessage({ type: "newapi.canvas.ready", nonce }, dashboardOrigin);
+        for (const origin of dashboardOrigins) {
+            window.parent.postMessage({ type: "newapi.canvas.ready", nonce }, origin);
+        }
         handshake = setTimeout(announceReady, 3000);
     }
 
@@ -69,7 +73,7 @@ export function beginHostedSession(onClose: () => void, onBusy?: () => void) {
     }
 
     async function receive(event: MessageEvent) {
-        if (event.source !== window.parent || event.origin !== dashboardOrigin || lifetime.signal.aborted) return;
+        if (event.source !== window.parent || !dashboardOrigins.includes(event.origin) || lifetime.signal.aborted) return;
         const message = event.data;
         if (message?.type === "newapi.canvas.logout") { close(); return; }
         if (message?.type === "newapi.canvas.busy" && nonce && message.nonce === nonce) {
