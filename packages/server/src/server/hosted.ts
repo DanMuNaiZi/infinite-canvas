@@ -73,7 +73,7 @@ function accountApp(storage: FsStorage, canvasOrigin: string) {
     return app;
 }
 
-// Capture only inline raster results. Other formats retain their original response.
+// Archive inline raster results and remember HTTPS image links.
 // An already-paid response remains deliverable if archiving is unavailable.
 async function saveImageResponse(response: globalThis.Response, res: Response, storage: FsStorage, target?: [string, string, string]) {
     const reader = response.body!.getReader();
@@ -111,6 +111,14 @@ async function saveImageResponse(response: globalThis.Response, res: Response, s
                         id: "generated-" + randomUUID(), kind: "image", title: "画布生成图片", source: "生成", coverUrl: url.href,
                         createdAt: stamp, updatedAt: stamp, data: { dataUrl: url.href, bytes: 0, width: 0, height: 0, mimeType: "" },
                     }] }, "canvas-generation");
+                    if (target) {
+                        const [projectId, nodeId, slotId] = target;
+                        await storage.attachGeneratedImage(projectId, nodeId, {
+                            id: slotId, status: "success", content: url.href,
+                            naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "",
+                        });
+                        target = undefined;
+                    }
                 }
                 continue;
             }

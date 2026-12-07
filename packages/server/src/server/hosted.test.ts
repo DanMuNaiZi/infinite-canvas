@@ -37,6 +37,8 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     const grants = new Map<string, number>([["alice", 7], ["alice-second", 7], ["bob", 22], ["expired", 22], [issuedFormat, 7]]);
     let upstreamStream: ServerResponse | undefined;
     let busy = false;
+    let linkedImageRequests = 0;
+    const linkedImageURL = "https://images.example.test/fixture.png";
     const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7uoAAAAASUVORK5CYII=", "base64");
     const gateway = await listen((req, res) => {
         const authorization = req.headers.authorization ?? "";
@@ -52,6 +54,10 @@ test("hosted Canvas isolates account data and relays models using its own grant"
         }
         if (req.url === "/v1/images/generations" && req.method === "POST") {
             return void res.setHeader("content-type", "application/json").end(JSON.stringify({ data: [{ b64_json: png.toString("base64") }] }));
+        }
+        if (req.url === "/v1/images/edits" && req.method === "POST") {
+            linkedImageRequests++;
+            return void res.setHeader("content-type", "application/json").end(JSON.stringify({ data: [{ url: linkedImageURL }] }));
         }
         if (req.url === "/v1/redirect") return void res.writeHead(302, { Location: "/api/canvas/introspect" }).end();
         if (req.url === "/v1/stream") {
@@ -152,6 +158,34 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     assert.equal((await saveLate(late)).status, 200);
     assert.deepEqual((await (await call("/api/storage/projects/saved-later", "alice")).json()).value.nodes, []);
     assert.equal((await (await call("/api/storage/projects/paid", "bob")).json()).value.nodes[0].metadata.status, "loading");
+    // The provider returned only a URL. The server must restore it even when no browser saves the response.
+    const linked = { ...pendingProject, id: "linked" };
+    const linkedProjectURL = "/api/storage/projects/linked";
+    const saveLinkedProject = (actor: string) => call(linkedProjectURL, actor, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ value: linked, clientId: "linked" }),
+    });
+    assert.equal((await saveLinkedProject("alice")).status, 200);
+    assert.equal((await saveLinkedProject("bob")).status, 200);
+    const linkedResult = await call("/v1/images/edits", "alice", {
+        method: "POST", headers: { "X-Canvas-Image-Target": '["linked","node","slot"]' },
+    });
+    assert.equal(linkedResult.status, 200);
+    assert.equal((await linkedResult.json()).data[0].url, linkedImageURL);
+    // A stale tab writes after completion, and a separate session then opens that same project.
+    assert.equal((await saveLinkedProject("alice")).status, 200);
+    const linkedNode = (await (await call(linkedProjectURL, "alice-second")).json()).value.nodes[0].metadata;
+    assert.equal(linkedNode.status, "success");
+    assert.equal(linkedNode.primaryImageId, "slot");
+    assert.equal(linkedNode.content, linkedImageURL);
+    assert.equal(linkedNode.images[0].status, "success");
+    assert.equal(linkedNode.images[0].content, linkedImageURL);
+    const linkedLibrary = (await (await call("/api/storage/library/state", "alice-second")).json()).value.state.assets;
+    assert.equal(linkedLibrary.filter((asset: { coverUrl?: string }) => asset.coverUrl === linkedImageURL).length, 1);
+    const otherLinkedNode = (await (await call(linkedProjectURL, "bob")).json()).value.nodes[0].metadata;
+    assert.equal(otherLinkedNode.images[0].status, "loading");
+    assert.equal(otherLinkedNode.images[0].content, "");
+    assert.equal(await (await call("/api/storage/library/state", "bob")).json(), null);
+    assert.equal(linkedImageRequests, 1);
     assert.match((await call("/assets/workbench-aB12_xZ9.js", "")).headers.get("cache-control") ?? "", /immutable/);
     for (const url of ["/canvas", "/api/hosted/me", "/api/assets/images/workbench-aB12_xZ9.js", "/assets/missing-aB12_xZ9.js"]) {
         assert.match((await call(url, "")).headers.get("cache-control") ?? "", /no-store/);

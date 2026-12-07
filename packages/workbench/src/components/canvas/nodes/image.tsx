@@ -10,6 +10,7 @@ import { canvasApply, nodeOpenPanel, nodePreviewImage, nodeRetry } from "@infini
 import { getPluginErrorMessage, PluginError } from "@infinite-canvas/shared/plugins";
 import { hostActions } from "@workbench/lib/canvas/host-actions";
 import { formatBytes } from "@workbench/lib/image-utils";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 import { readNodeResource } from "@workbench/lib/canvas/node-registry";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
@@ -61,7 +62,8 @@ export function ImageContent({ ctx }: CanvasNodeContentProps) {
     const isBatchRoot = batchCount > 1;
     const primaryImageId = node.metadata?.primaryImageId || images[0]?.id;
     const primaryImage = images.find((image) => image.id === primaryImageId);
-    const primarySource = hasImage ? previewUrlFor(resource.storageKey) : undefined;
+    const primarySource = hasImage ? previewUrlFor(resource.storageKey) ??
+        (isHostedCanvas && !resource.storageKey && resource.url?.startsWith("https://") ? resource.url : undefined) : undefined;
 
     let content;
     if (!isBatchRoot && node.metadata?.status === "loading") content = (
@@ -94,6 +96,7 @@ export function ImageContent({ ctx }: CanvasNodeContentProps) {
                 {primarySource && primarySource !== failedPreview ? (
                     <img
                         src={primarySource}
+                        referrerPolicy="no-referrer"
                         alt={node.title}
                         draggable={false}
                         onDragStart={(event) => event.preventDefault()}
@@ -152,7 +155,8 @@ function ExpandedImageCard({ node, image, index, scope, onView, onSetPrimary, on
     const row = Math.floor(slot / columns);
     const x = column * (node.width + 18);
     const y = (row - rows + 1) * (node.height + 18);
-    const source = hasImage ? previewUrlFor(resource.storageKey) : undefined;
+    const source = hasImage ? previewUrlFor(resource.storageKey) ??
+        (isHostedCanvas && !resource.storageKey && resource.url?.startsWith("https://") ? resource.url : undefined) : undefined;
 
     return (
         <div
@@ -177,7 +181,7 @@ function ExpandedImageCard({ node, image, index, scope, onView, onSetPrimary, on
                 onView();
             }}
         >
-            {source && source !== failedPreview ? <img src={source} alt={node.title} draggable={false} onError={() => setFailedPreview(source)} className="pointer-events-none h-full w-full select-none object-contain" /> : hasImage ? <div className="grid size-full place-items-center" title="双击查看图片"><ImageIcon className="size-6 opacity-40" /></div> : <ImageSlotStatus image={image} />}
+            {source && source !== failedPreview ? <img src={source} referrerPolicy="no-referrer" alt={node.title} draggable={false} onError={() => setFailedPreview(source)} className="pointer-events-none h-full w-full select-none object-contain" /> : hasImage ? <div className="grid size-full place-items-center" title="双击查看图片"><ImageIcon className="size-6 opacity-40" /></div> : <ImageSlotStatus image={image} />}
             {hasImage ? (
                 <div className="pointer-events-none absolute inset-x-2 top-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover/node:pointer-events-auto group-hover/node:opacity-100">
                     <button type="button" className="flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border px-1.5 text-[10px] font-medium shadow-[0_6px_18px_rgba(15,23,42,.16)] backdrop-blur-md transition hover:scale-[1.02]" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.activeText }} title="下载" onClick={(event) => (event.stopPropagation(), onDownload())}>
