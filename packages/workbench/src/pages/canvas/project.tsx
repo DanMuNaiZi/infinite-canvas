@@ -37,6 +37,7 @@ import { executeCommand } from "@workbench/lib/plugins/commands";
 import { registerChangedCanvasAssets } from "@workbench/lib/canvas/register-canvas-asset";
 import { builtinPlugin, pluginRegistry, workspaceBinding } from "@workbench/lib/plugins/registry";
 import { readImageBlob } from "@workbench/services/image-storage";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 import { readMediaBlob } from "@workbench/services/file-storage";
 import { readVideoPlayhead } from "@workbench/components/media-player";
 import type { CanvasDocumentOp } from "@infinite-canvas/shared/canvas/ops/apply";
@@ -88,7 +89,7 @@ type ConnectionDropTarget = {
     isNearNode: boolean;
 };
 
-type ImagePreviewRecord = { nodeId: string; title: string; url?: string; close: () => void };
+type ImagePreviewRecord = { nodeId: string; title: string; url?: string; failed?: boolean; close: () => void };
 
 const CONNECTION_HANDLE_HIT_RADIUS = 40;
 const CONNECTION_NODE_HIT_PADDING = 32;
@@ -276,13 +277,17 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
             { command: nodePreviewImage, title: "预览图片", enabled: (input, context) => resolve(input, context).media.kind === "image", run: async (input, context) => {
                 const access = capture(input, context);
                 if (access.media.kind !== "image") { access.close(); throw new PluginError("PLUGIN_NOT_FOUND"); }
+                const { storageKey, url } = access.media;
+                // Hosted image cards can display HTTPS links whose servers disallow a cross-origin fetch.
+                const externalUrl = isHostedCanvas && !storageKey && url?.startsWith("https://") ? url : undefined;
+                let objectUrl: string | undefined;
                 let closed = false;
-                const record: ImagePreviewRecord = { nodeId: input.nodeId, title: access.node.title || "图片", close: () => {
+                const record: ImagePreviewRecord = { nodeId: input.nodeId, title: access.node.title || "图片", url: externalUrl, close: () => {
                     if (closed) return;
                     closed = true;
                     access.signal.removeEventListener("abort", record.close);
                     access.close();
-                    if (record.url) URL.revokeObjectURL(record.url);
+                    if (objectUrl) URL.revokeObjectURL(objectUrl);
                     if (imagePreviewRef.current === record) { imagePreviewRef.current = null; setImagePreview(null); }
                 } };
                 const previous = imagePreviewRef.current;
@@ -290,11 +295,12 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                 previous?.close();
                 access.signal.addEventListener("abort", record.close, { once: true });
                 setImagePreview(record);
+                if (externalUrl) return;
                 try {
-                    const blob = await readImageBlob(access.media.storageKey, access.media.url, { signal: access.signal });
+                    const blob = await readImageBlob(storageKey, url, { signal: access.signal });
                     access.signal.throwIfAborted();
-                    record.url = URL.createObjectURL(blob);
-                    setImagePreview({ ...record });
+                    objectUrl = URL.createObjectURL(blob);
+                    setImagePreview({ ...record, url: objectUrl });
                 } catch (error) { record.close(); throw error; }
             } },
         ];
@@ -1231,7 +1237,16 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 
                 <CanvasDialog title="图片详情" open={Boolean(imagePreview)} onClose={() => imagePreview?.close()}>
                     <div className="flex max-h-[80vh] items-center justify-center">
-                        {imagePreview?.url ? <img src={imagePreview.url} alt={imagePreview.title} className="max-h-[80vh] max-w-full object-contain" /> : imagePreview && <span className="p-6">正在读取图片…</span>}
+                        {imagePreview?.url && !imagePreview.failed ? (
+                            <img
+                                key={imagePreview.url}
+                                src={imagePreview.url}
+                                alt={imagePreview.title}
+                                referrerPolicy="no-referrer"
+                                onError={() => setImagePreview((current) => current && current.close === imagePreview.close ? { ...current, failed: true } : current)}
+                                className="max-h-[80vh] max-w-full object-contain"
+                            />
+                        ) : imagePreview && <span role="status" className="p-6">{imagePreview.failed ? "无法加载图片" : "正在读取图片…"}</span>}
                     </div>
                 </CanvasDialog>
 
