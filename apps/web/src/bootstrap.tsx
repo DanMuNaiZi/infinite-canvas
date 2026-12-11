@@ -11,6 +11,7 @@ import { router } from "./router";
 import { NavigationContext } from "@infinite-canvas/workbench/constant/navigation-tools";
 import { navigationTools } from "./navigation";
 import { isHostedCanvas } from "@infinite-canvas/workbench/lib/hosted-session";
+import { sharedBoardIdFor } from "@infinite-canvas/workbench/lib/shared-boards";
 
 export function mountApp(resumeKey?: string) {
     if (!isHostedCanvas) initAnalytics();
@@ -34,7 +35,7 @@ export function mountApp(resumeKey?: string) {
         const path = router.state.location.pathname;
         const id = /^\/canvas\/([\w-]{1,128})\/?$/.exec(path)?.[1];
         try {
-            if (id) sessionStorage.setItem(resumeKey, id);
+            if (id) sessionStorage.setItem(resumeKey, id + (sharedBoardIdFor(new URL(path + router.state.location.search, location.origin)) ? "?shared=1" : ""));
             else if (path === "/canvas" || path === "/canvas/") sessionStorage.removeItem(resumeKey);
         } catch { /* Storage is optional. */ }
     };

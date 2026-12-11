@@ -1,0 +1,526 @@
+import express, { type Express, type Request, type Response } from "express";
+import { mkdirSync, realpathSync } from "node:fs";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { z } from "zod";
+import { archiveThreadSchema } from "@infinite-canvas/shared/chat";
+import { canvasDocumentSchema } from "@infinite-canvas/shared/canvas/schema/canvas";
+import { StorageError } from "@infinite-canvas/shared/storage-data";
+import { FsStorage } from "../storage/fs-storage.js";
+import { hostedAssetBytes, mountStorage } from "./storage.js";
+
+const prefix = "/api/canvas/boards";
+const gatewayPrefix = "/api/canvas/internal/boards";
+const idSchema = z.string().regex(/^[\w-]{1,128}$/);
+const requestIdSchema = z.string().uuid();
+const role = z.enum(["owner", "manager", "editor", "viewer"]);
+const boardSchema = z.object({
+    id: idSchema, ownerId: z.number().int().positive(), sourceProjectId: idSchema, title: z.string(), role,
+    billingEnabled: z.boolean(), active: z.boolean(), state: z.enum(["pending", "active", "deleted"]).optional(),
+    canConfigureBilling: z.boolean().optional(),
+});
+type Board = z.infer<typeof boardSchema>;
+const boardResponse = z.object({ data: boardSchema });
+const boardList = z.object({ data: z.array(boardSchema) });
+const modelList = z.object({
+    object: z.literal("list"),
+    data: z.array(z.object({
+        id: z.string().min(1), object: z.literal("model"), created: z.number().int(), owned_by: z.string(),
+        supported_endpoint_types: z.array(z.string()).optional(),
+    })),
+});
+const requestTarget = z.tuple([idSchema, idSchema, idSchema]);
+export type BoardImageTarget = z.infer<typeof requestTarget>;
+const versionSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const documentWrite = z.object({ document: canvasDocumentSchema, version: versionSchema, clientId: z.string() }).strict();
+const publication = z.object({ projectId: idSchema, title: z.string().trim().min(1).max(200).optional() }).strict();
+const subject = z.object({ subjectKind: z.enum(["user", "group"]), subject: z.string().trim().min(1).max(128) }).strict();
+const memberWrite = subject.extend({ role: z.enum(["manager", "editor", "viewer"]) });
+const grantSubject = z.object({ userId: z.number().int().safe().positive() }).strict();
+const grantWrite = grantSubject.extend({ limit: z.number().int().safe().nonnegative(), expiresAt: z.number().int().safe().positive() });
+const billingPatch = z.object({ enabled: z.boolean() }).strict();
+const generationResolution = grantSubject.extend({ requestId: requestIdSchema, resolution: z.enum(["release", "charge"]) });
+const statusSchema = z.object({ data: z.object({
+    requestId: requestIdSchema, actorId: z.number().int().positive(), status: z.string(),
+    result: z.unknown().optional(), target: requestTarget.optional().nullable(),
+    targetRevision: z.union([versionSchema, z.literal("")]).optional().nullable(),
+}).passthrough() }).passthrough();
+const scopedStorage = /^\/storage\/(?:chats|library|imageRecords|videoRecords|audioRecords|agentRecords)(?:\/|$)/;
+const fileCollection = "(?:images|previews|media|plugin-files(?::|%3[Aa])[^/]+)";
+const scopedAssets = new RegExp("^/assets/" + fileCollection + "/[^/]+$");
+const scopedAssetRecords = new RegExp("^/storage/" + fileCollection + "(?:/[^/]+)?$");
+const scopedInspection = new RegExp("^/storage-inspection/(?:" + fileCollection + "|references|images/[^/]+/preview)$");
+const imageRoute = /^\/v1\/images\/(?:generations|edits)$/;
+const historyRoute = /^\/generations(?:\/([^/]+))?$/;
+const archiveResultsCollection = "boardImageResults";
+
+type BoardStore = { storage: FsStorage; app: Express };
+type Lease = { store: Promise<BoardStore>; requests: number; closing?: Promise<void> };
+export type BoardImageArchiveOptions = { path: string; key: string; nodeVersion?: string; version?: { before: string; after: string } };
+type ArchivedGeneration = { result: unknown; version?: BoardImageArchiveOptions["version"] };
+
+type BoardRequest = {
+    userId: number;
+    grant: string;
+    ip: string;
+    signal: AbortSignal;
+    privateStorage: () => Promise<FsStorage>;
+    watch: (storage: FsStorage, stillAllowed: () => Promise<boolean>) => void;
+};
+
+function sendError(res: Response, status: number, code: string) {
+    if (!res.destroyed) res.status(status).json({ error: { code } });
+}
+
+function decodeGateway<T>(schema: z.ZodType<T>, value: unknown) {
+    const parsed = schema.safeParse(value);
+    if (!parsed.success) throw new Error("Canvas gateway returned an invalid response.");
+    return parsed.data;
+}
+
+async function readGenerationResult(response: globalThis.Response) {
+    if (!response.body) throw new Error("Missing canvas generation response.");
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+            if (total > hostedAssetBytes) throw new Error("Canvas generation response exceeds the upload limit.");
+            chunks.push(Buffer.from(value));
+        }
+        return JSON.parse(Buffer.concat(chunks, total).toString("utf8")) as unknown;
+    } finally { await reader.cancel().catch(() => undefined); }
+}
+
+function allowEdit(board: Board) {
+    return board.role !== "viewer";
+}
+
+function allowMembers(board: Board) {
+    return board.role === "manager" || board.role === "owner";
+}
+
+function rewriteScopedStorage(app: Express, req: Request, res: Response, rest: string, next: (error?: unknown) => void) {
+    const original = req.url;
+    const query = original.indexOf("?");
+    req.url = "/api" + rest + (query < 0 ? "" : original.slice(query));
+    app(req, res, (error?: unknown) => {
+        req.url = original;
+        if (error) next(error);
+        else res.sendStatus(404);
+    });
+}
+
+export function createHostedBoards(options: {
+    dataDir: string;
+    gatewayOrigin: string;
+    internalSecret: string;
+    shutdown: AbortSignal;
+    archiveImageResult: (result: unknown, storage: FsStorage, target: BoardImageTarget | undefined, options: BoardImageArchiveOptions) => Promise<unknown>;
+}) {
+    const boardRoot = path.join(options.dataDir, "boards");
+    mkdirSync(boardRoot, { recursive: true, mode: 0o700 });
+    if (realpathSync(boardRoot) !== boardRoot) throw new Error("Canvas board directory cannot be a symbolic link.");
+
+    const leases = new Map<string, Lease>();
+    const archives = new Map<string, Promise<ArchivedGeneration>>();
+    const uploadChecks = new WeakMap<Request, () => Promise<void>>();
+    const parseJSON = express.json({ limit: "30mb", inflate: false });
+
+    async function acquire(boardId: string) {
+        let lease = leases.get(boardId);
+        while (lease?.closing) {
+            await lease.closing;
+            lease = leases.get(boardId);
+        }
+        if (!lease) {
+            const store = (async () => {
+                const directory = path.join(boardRoot, boardId);
+                mkdirSync(directory, { recursive: true, mode: 0o700 });
+                if (realpathSync(directory) !== directory) throw new StorageError("STORAGE_UNAVAILABLE");
+                const storage = await FsStorage.open(directory, true);
+                try {
+                    const app = express();
+                    app.enable("case sensitive routing");
+                    mountStorage(app, storage, { hosted: true, authorizeAssetWrite: async (req) => {
+                        const authorize = uploadChecks.get(req);
+                        if (!authorize) throw new Error("Missing board authorization for asset upload.");
+                        await authorize();
+                    } });
+                    return { storage, app };
+                } catch (error) { await storage.close(); throw error; }
+            })();
+            lease = { store, requests: 0 };
+            leases.set(boardId, lease);
+        }
+        lease.requests++;
+        return lease;
+    }
+
+    function release(boardId: string, lease: Lease) {
+        if (--lease.requests) return;
+        lease.closing = (async () => {
+            try { await (await lease.store).storage.close(); }
+            catch { /* Failed opens already release the lock. */ }
+            finally { leases.delete(boardId); }
+        })();
+    }
+
+    function gatewayHeaders(auth: BoardRequest) {
+        return new Headers({
+            Authorization: "Bearer " + auth.grant, "X-Canvas-Internal-Secret": options.internalSecret,
+            "X-Forwarded-For": auth.ip, "X-Real-IP": auth.ip,
+        });
+    }
+
+    async function metadata(auth: BoardRequest, body: Record<string, unknown>) {
+        const headers = gatewayHeaders(auth);
+        headers.set("Content-Type", "application/json");
+        return fetch(options.gatewayOrigin + gatewayPrefix, {
+            method: "POST", headers, body: JSON.stringify(body), redirect: "manual",
+            signal: AbortSignal.any([auth.signal, AbortSignal.timeout(5000)]),
+        });
+    }
+
+    async function currentBoard(auth: BoardRequest, boardId: string) {
+        const response = await metadata(auth, { action: "resolve", id: boardId });
+        if (!response.ok) return { response };
+        const { data: board } = decodeGateway(boardResponse, await response.json());
+        return board.id === boardId && board.active ? { board } : {};
+    }
+
+    async function boardWithCurrentTitle(board: Board) {
+        const lease = await acquire(board.id);
+        try {
+            const { storage } = await lease.store;
+            const current = await storage.readBoardDocument(board.id);
+            return current ? { ...board, title: current.document.title } : board;
+        } finally { release(board.id, lease); }
+    }
+
+    async function sendGateway(res: Response, response: globalThis.Response, body?: unknown) {
+        if (response.status >= 300 && response.status < 400) {
+            await response.body?.cancel();
+            return sendError(res, 502, "BOARD_GATEWAY_UNAVAILABLE");
+        }
+        // A generation may relay an upstream credential error. Keep it distinct
+        // from a rejected New API login grant.
+        if (response.status === 401 && !response.headers.has("X-Canvas-Request-ID")) {
+            res.set("X-Canvas-Session-Invalid", "1");
+        }
+        for (const name of ["X-Canvas-Request-ID", "Retry-After"]) {
+            const value = response.headers.get(name);
+            if (value) res.set(name, value);
+        }
+        if (response.status === 204) return void res.status(204).end();
+        if (body !== undefined) return void res.status(response.status).json(body);
+        const contentType = response.headers.get("Content-Type") ?? "";
+        if (contentType.toLowerCase().includes("application/json")) {
+            return void res.status(response.status).json(await response.json());
+        }
+        await response.body?.cancel();
+        sendError(res, response.status < 400 ? 502 : response.status, "BOARD_GATEWAY_UNAVAILABLE");
+    }
+
+    function readBody(req: Request, res: Response) {
+        return new Promise<void>((resolve, reject) => parseJSON(req, res, (error) => error ? reject(error) : resolve()));
+    }
+
+    async function activate(auth: BoardRequest, board: Board) {
+        return metadata(auth, { action: "activate", id: board.id });
+    }
+
+    async function resumePublications(auth: BoardRequest, listed: Board[]) {
+        const response = await metadata(auth, { action: "sources" });
+        if (!response.ok) {
+            await response.body?.cancel();
+            return;
+        }
+        const pending = decodeGateway(boardList, await response.json()).data.filter((board) =>
+            board.state === "pending" && board.ownerId === auth.userId);
+        if (!pending.length) return;
+        const source = await auth.privateStorage();
+        for (const board of pending) {
+            if ((await source.readPublication(board.sourceProjectId)).boardId !== board.id) continue;
+            const lease = await acquire(board.id);
+            try {
+                const { storage } = await lease.store;
+                if (!await storage.readBoardDocument(board.id)) continue;
+                const retried = await activate(auth, board);
+                if (retried.ok) {
+                    const { data } = decodeGateway(boardResponse, await retried.json());
+                    if (data.active && data.id === board.id && !listed.some((active) => active.id === data.id)) listed.push(data);
+                } else await retried.body?.cancel();
+            } finally { release(board.id, lease); }
+        }
+    }
+
+    async function archive(storage: FsStorage, boardId: string, actorId: number, requestId: string, result: unknown,
+        target: BoardImageTarget | undefined, nodeVersion: string | undefined) {
+        const key = actorId + "-" + requestId;
+        const archiveId = boardId + "/" + key;
+        const existing = archives.get(archiveId);
+        if (existing) return existing;
+        const pending = (async () => {
+            const saved = await storage.read<ArchivedGeneration>(archiveResultsCollection, key);
+            if (saved?.value) return saved.value;
+            const settings: BoardImageArchiveOptions = {
+                key, path: prefix + "/" + boardId + "/assets/images/", nodeVersion,
+            };
+            const archived = { result: await options.archiveImageResult(result, storage, nodeVersion ? target : undefined, settings), version: settings.version };
+            await storage.save(archiveResultsCollection, key, archived, "canvas-generation");
+            return archived;
+        })().finally(() => archives.delete(archiveId));
+        archives.set(archiveId, pending);
+        return pending;
+    }
+
+    async function generate(req: Request, res: Response, auth: BoardRequest, board: Board, storage: FsStorage, rest: string) {
+        if (!allowEdit(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+        const id = requestIdSchema.safeParse(req.get("Idempotency-Key"));
+        if (!id.success) return sendError(res, 400, "INVALID_GENERATION_ID");
+        let target: BoardImageTarget | undefined;
+        const rawTarget = req.get("X-Canvas-Image-Target");
+        if (rawTarget) {
+            try { target = requestTarget.parse(JSON.parse(rawTarget)); }
+            catch { return sendError(res, 400, "INVALID_GENERATION_TARGET"); }
+            if (target[0] !== board.id) return sendError(res, 400, "INVALID_GENERATION_TARGET");
+        }
+        const headers = gatewayHeaders(auth);
+        headers.set("Idempotency-Key", id.data);
+        const confirmation = req.get("X-Canvas-Payment-Confirmation");
+        if (confirmation) headers.set("X-Canvas-Payment-Confirmation", confirmation);
+        const contentType = req.get("Content-Type");
+        if (contentType) headers.set("Content-Type", contentType);
+        if (target) headers.set("X-Canvas-Image-Target", JSON.stringify(target));
+        const nodeVersion = await storage.rememberBoardImageTarget(auth.userId + "-" + id.data, target);
+        if (nodeVersion) headers.set("X-Canvas-Target-Revision", nodeVersion);
+
+        // The gateway owns idempotency and charging. A browser disconnect does not cancel archiving.
+        const response = await fetch(options.gatewayOrigin + gatewayPrefix + "/" + board.id + rest.slice("/v1".length), {
+            method: "POST", headers, body: Readable.toWeb(req) as ReadableStream<Uint8Array>,
+            duplex: "half", redirect: "manual", signal: options.shutdown,
+        } as RequestInit & { duplex: "half" });
+        if (response.status !== 200) {
+            if (res.destroyed) {
+                await response.body?.cancel();
+                return;
+            }
+            return sendGateway(res, response);
+        }
+        const requestId = requestIdSchema.safeParse(response.headers.get("X-Canvas-Request-ID"));
+        if (!requestId.success || requestId.data !== id.data || !(response.headers.get("Content-Type") ?? "").includes("application/json")) {
+            await response.body?.cancel();
+            if (!res.destroyed) sendError(res, 502, "BOARD_GENERATION_UNAVAILABLE");
+            return;
+        }
+        const archived = await archive(storage, board.id, auth.userId, requestId.data, await readGenerationResult(response), target, nodeVersion);
+        if (!res.destroyed) {
+            // A completed operation is retained and billed, but revoked users cannot retrieve its output.
+            const checked = await currentBoard(auth, board.id);
+            if (checked.response) return sendGateway(res, checked.response);
+            if (!checked.board) return sendError(res, 404, "BOARD_NOT_FOUND");
+            if (archived.version) res.set({
+                "X-Canvas-Document-Before": archived.version.before, "X-Canvas-Document-After": archived.version.after,
+            });
+            await sendGateway(res, response, archived.result);
+        }
+    }
+
+    async function history(res: Response, auth: BoardRequest, board: Board, storage: FsStorage, match: RegExpExecArray) {
+        const requestId = match[1];
+        if (requestId !== undefined && !requestIdSchema.safeParse(requestId).success) return sendError(res, 404, "BOARD_GENERATION_NOT_FOUND");
+        const response = await fetch(options.gatewayOrigin + gatewayPrefix + "/" + board.id + match[0], {
+            headers: gatewayHeaders(auth), redirect: "manual", signal: auth.signal,
+        });
+        if (!requestId || !response.ok) return sendGateway(res, response);
+        const parsed = statusSchema.safeParse(await readGenerationResult(response));
+        if (!parsed.success || parsed.data.data.actorId !== auth.userId || parsed.data.data.requestId !== requestId) {
+            return sendError(res, 502, "BOARD_GENERATION_UNAVAILABLE");
+        }
+        const state = parsed.data.data;
+        if (state.status === "settled" && state.result !== undefined) {
+            const target = state.target?.[0] === board.id ? state.target : undefined;
+            const archived = await archive(storage, board.id, state.actorId, requestId, state.result, target, state.targetRevision ?? undefined);
+            Object.assign(state, { result: archived.result, documentBefore: archived.version?.before, documentAfter: archived.version?.after });
+            const checked = await currentBoard(auth, board.id);
+            if (checked.response) return sendGateway(res, checked.response);
+            if (!checked.board) return sendError(res, 404, "BOARD_NOT_FOUND");
+        }
+        await sendGateway(res, response, parsed.data);
+    }
+
+    async function dispatch(req: Request, res: Response, auth: BoardRequest, next: (error?: unknown) => void) {
+        const suffix = req.path.slice(prefix.length);
+        const method = req.method === "HEAD" ? "GET" : req.method;
+        if (!suffix || suffix === "/") {
+            if (method === "GET") {
+                const response = await metadata(auth, { action: "list" });
+                if (!response.ok) return sendGateway(res, response);
+                const active = decodeGateway(boardList, await response.json()).data.filter((board) => board.active);
+                await resumePublications(auth, active);
+                res.json({ data: await Promise.all(active.map(boardWithCurrentTitle)) });
+                return;
+            }
+            if (method !== "POST") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
+            await readBody(req, res);
+            const input = publication.parse(req.body);
+            const source = await auth.privateStorage();
+            const existing = await source.readPublication(input.projectId);
+            if (!existing.document) return sendError(res, 404, "BOARD_NOT_FOUND");
+            const response = await metadata(auth, {
+                action: "create", sourceProjectId: input.projectId, title: input.title ?? existing.document.title,
+            });
+            if (!response.ok) return sendGateway(res, response);
+            const { data: board } = decodeGateway(boardResponse, await response.json());
+            if (board.ownerId !== auth.userId || board.sourceProjectId !== input.projectId || board.state === "deleted" ||
+                (existing.boardId && existing.boardId !== board.id)) {
+                return sendError(res, 409, "BOARD_PUBLICATION_UNAVAILABLE");
+            }
+            const lease = await acquire(board.id);
+            try {
+                const { storage } = await lease.store;
+                await source.publishProject(input.projectId, board.id, storage, board.title);
+                if (board.active) return void res.json({ data: board });
+                const activated = await activate(auth, board);
+                if (!activated.ok) return sendGateway(res, activated);
+                const parsed = decodeGateway(boardResponse, await activated.json());
+                if (!parsed.data.active || parsed.data.id !== board.id) return sendError(res, 502, "BOARD_GATEWAY_UNAVAILABLE");
+                return void res.status(201).json(parsed);
+            } finally { release(board.id, lease); }
+            return;
+        }
+
+        const parts = /^\/([\w-]{1,128})(\/.*)?$/.exec(suffix);
+        if (!parts) return sendError(res, 404, "BOARD_NOT_FOUND");
+        const [, boardId, rest = ""] = parts;
+        const resolved = await currentBoard(auth, boardId);
+        if (resolved.response) return sendGateway(res, resolved.response);
+        const { board } = resolved;
+        if (!board) return sendError(res, 404, "BOARD_NOT_FOUND");
+        if (rest === "/v1/models") {
+            if (method !== "GET") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
+            const response = await fetch(options.gatewayOrigin + gatewayPrefix + "/" + board.id + "/models", {
+                headers: gatewayHeaders(auth), redirect: "manual", signal: auth.signal,
+            });
+            if (!response.ok) return sendGateway(res, response);
+            return void res.json(decodeGateway(modelList, await response.json()));
+        }
+        if (!rest || rest === "/") {
+            if (method === "GET") return void res.json({ data: await boardWithCurrentTitle(board) });
+            if (method === "DELETE") return sendGateway(res, await metadata(auth, { action: "delete", id: boardId }));
+            if (method !== "PATCH") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
+            if (!allowMembers(board) || !board.canConfigureBilling) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+            await readBody(req, res);
+            const { enabled } = billingPatch.parse(req.body);
+            return sendGateway(res, await metadata(auth, { action: "billing.set", id: boardId, enabled }));
+        }
+        if (rest === "/generations/resolve") {
+            if (method !== "POST") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
+            if (!allowMembers(board) || !board.canConfigureBilling) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+            await readBody(req, res);
+            const fields = generationResolution.parse(req.body);
+            return sendGateway(res, await metadata(auth, { ...fields, action: "generation.resolve", id: boardId }));
+        }
+        if (rest === "/acl" || rest === "/generation-grants") {
+            if (method === "GET" && rest === "/generation-grants") {
+                return sendGateway(res, await metadata(auth, { action: "grant.self", id: boardId }));
+            }
+            if (!allowMembers(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+            if (method === "GET") return sendGateway(res, await metadata(auth, { action: "members", id: boardId }));
+            if (method !== "PUT" && method !== "DELETE") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
+            await readBody(req, res);
+            const fields = rest === "/acl" ? (method === "PUT" ? memberWrite : subject).parse(req.body)
+                : (method === "PUT" ? grantWrite : grantSubject).parse(req.body);
+            const action = (rest === "/acl" ? "member." : "grant.") + (method === "PUT" ? "put" : "delete");
+            return sendGateway(res, await metadata(auth, { ...fields, action, id: boardId }));
+        }
+
+        const lease = await acquire(boardId);
+        const closed = res.destroyed ? Promise.resolve() : new Promise<void>((resolve) => res.once("close", resolve));
+        try {
+            const { storage, app } = await lease.store;
+            if (auth.signal.aborted) return;
+            if (rest === "/document") {
+                if (method === "GET") {
+                    const document = await storage.readBoardDocument(boardId);
+                    if (!document) return sendError(res, 404, "BOARD_NOT_FOUND");
+                    return void res.json({ ...document, role: board.role, canConfigureBilling: board.canConfigureBilling });
+                }
+                if (method !== "PUT") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
+                if (!allowEdit(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+                await readBody(req, res);
+                const { document, version, clientId } = documentWrite.parse(req.body);
+                const checked = await currentBoard(auth, boardId);
+                if (checked.response) return sendGateway(res, checked.response);
+                if (!checked.board || !allowEdit(checked.board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+                const saved = await storage.saveBoardDocument(boardId, document, version, clientId);
+                if (!saved.saved) return void res.status(409).json({ error: { code: "BOARD_VERSION_CONFLICT" }, version: saved.version });
+                return void res.json({ document: saved.document, version: saved.version, role: board.role, canConfigureBilling: board.canConfigureBilling });
+            }
+            if (rest === "/storage/events" && method === "GET") {
+                auth.watch(storage, async () => {
+                    const check = await currentBoard(auth, boardId);
+                    await check.response?.body?.cancel();
+                    return Boolean(check.board);
+                });
+                await closed;
+                return;
+            }
+            if (imageRoute.test(rest) && method === "POST") return await generate(req, res, auth, board, storage, rest);
+            const generateHistory = historyRoute.exec(rest);
+            if (generateHistory && method === "GET") return await history(res, auth, board, storage, generateHistory);
+            const scoped = scopedStorage.test(rest) || scopedAssets.test(rest) ||
+                (method === "GET" && (scopedAssetRecords.test(rest) || scopedInspection.test(rest)));
+            if (!scoped) return sendError(res, 404, "BOARD_NOT_FOUND");
+            if (method !== "GET" && !allowEdit(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+            if (method === "PUT" && rest.startsWith("/storage/chats/")) {
+                await readBody(req, res);
+                const thread = archiveThreadSchema.safeParse(req.body?.value);
+                if (req.body?.value !== null && (!thread.success || thread.data.projectId !== boardId)) {
+                    return sendError(res, 400, "BOARD_INVALID_CHAT");
+                }
+            }
+            if (method === "POST" && rest.startsWith("/storage/chats/")) {
+                await readBody(req, res);
+                if (req.body?.next?.projectId !== boardId) return sendError(res, 400, "BOARD_INVALID_CHAT");
+            }
+            if (method === "PUT" && scopedAssets.test(rest)) {
+                uploadChecks.set(req, async () => {
+                    const checked = await currentBoard(auth, boardId);
+                    await checked.response?.body?.cancel();
+                    if (!checked.board || !allowEdit(checked.board)) {
+                        throw Object.assign(new Error("Board access is unavailable."), { status: 403 });
+                    }
+                });
+            } else if (method !== "GET") {
+                if (["PUT", "POST", "PATCH"].includes(method)) await readBody(req, res);
+                const checked = await currentBoard(auth, boardId);
+                if (checked.response) return sendGateway(res, checked.response);
+                if (!checked.board || !allowEdit(checked.board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+            }
+            rewriteScopedStorage(app, req, res, rest, next);
+            await closed;
+        } finally {
+            uploadChecks.delete(req);
+            release(boardId, lease);
+        }
+    }
+
+    return {
+        async handle(req: Request, res: Response, auth: BoardRequest, next: (error?: unknown) => void) {
+            try { await dispatch(req, res, auth, next); }
+            catch (error) {
+                if (error instanceof z.ZodError) sendError(res, 400, "BOARD_INVALID_REQUEST");
+                else if ((error as { status?: number })?.status === 409) sendError(res, 409, "BOARD_PROJECT_BUSY");
+                else next(error);
+            }
+        },
+        async close() {
+            for (const lease of leases.values()) await lease.closing;
+        },
+    };
+}

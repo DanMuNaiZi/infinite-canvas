@@ -37,7 +37,7 @@ import { executeCommand } from "@workbench/lib/plugins/commands";
 import { registerChangedCanvasAssets } from "@workbench/lib/canvas/register-canvas-asset";
 import { builtinPlugin, pluginRegistry, workspaceBinding } from "@workbench/lib/plugins/registry";
 import { readImageBlob } from "@workbench/services/image-storage";
-import { isHostedCanvas } from "@workbench/lib/hosted-session";
+import { fetchHosted, isHostedCanvas } from "@workbench/lib/hosted-session";
 import { readMediaBlob } from "@workbench/services/file-storage";
 import { readVideoPlayhead } from "@workbench/components/media-player";
 import type { CanvasDocumentOp } from "@infinite-canvas/shared/canvas/ops/apply";
@@ -77,9 +77,13 @@ import { getNodeDefinition, useNodeRegistryVersion } from "@workbench/lib/canvas
 import { registerBuiltinNodes } from "@workbench/components/canvas/nodes/builtin-nodes";
 import { CanvasRefreshShell } from "@workbench/components/canvas/canvas-refresh-shell";
 import { ConnectionCreateMenu, NodeCreateMenu, type PendingConnectionCreate } from "@workbench/components/canvas/canvas-create-menus";
-import { CanvasNodeType, type CanvasNodeData, type CanvasNodeMetadata, type Position } from "@infinite-canvas/shared/canvas/schema/canvas";
+import { CanvasNodeType, type CanvasDocument, type CanvasNodeData, type CanvasNodeMetadata, type Position } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { type ConnectionHandle, type ContextMenuState, type SelectionBox, type ViewportTransform } from "@workbench/types/canvas";
 import { pasteSystemClipboard } from "./clipboard";
+import { boardData, boardEndpoint, boardRoleLabels, getBoardStatus, hostedBoardScope, subscribeBoardStatus, type SharedBoard } from "@workbench/lib/shared-boards";
+import { BoardContents, BoardManagement, BoardUsage, useBoardGenerationHistory } from "./shared-boards";
+import { exportCanvasProjects } from "@workbench/lib/canvas/canvas-export";
+import { useQuery } from "@tanstack/react-query";
 
 // Register built-in nodes in the shared registry once when the module loads.
 registerBuiltinNodes();
@@ -97,6 +101,8 @@ const CONNECTION_NODE_HIT_PADDING = 32;
 export default function CanvasPage() {
     const { id: projectId = "" } = useParams<{ id: string }>();
     const navigate = useNavigate();
+    const shared = hostedBoardScope() === projectId;
+    const board = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
     const hydrated = useCanvasStore((state) => state.hydrated);
     const reloadVersion = useCanvasStore((state) => state.reloads[projectId] ?? 0);
     const deletionStatus = useCanvasStore((state) => state.projectDeletions[projectId]);
@@ -106,17 +112,30 @@ export default function CanvasPage() {
     useEffect(() => {
         if (!hydrated || deletionStatus) return;
         const project = useCanvasStore.getState().openProject(projectId);
-        if (!project) { navigate("/canvas", { replace: true }); return; }
-        const nodes = resetInterruptedGeneration(project.nodes, projectId, Boolean(models.tasks));
+        if (!project) { if (!shared) navigate("/canvas", { replace: true }); return; }
+        const nodes = shared ? project.nodes : resetInterruptedGeneration(project.nodes, projectId, Boolean(models.tasks));
         const restored = { ...project, nodes };
         if (nodes.some((node, i) => node !== project.nodes[i])) useCanvasStore.getState().updateProject(projectId, { nodes });
-        const session = new CanvasSession({ project: restored, store: useCanvasStore.getState() });
+        const session = new CanvasSession({
+            project: restored,
+            store: useCanvasStore.getState(),
+            ...(shared && { canEdit: () => {
+                const status = getBoardStatus();
+                return !status.unavailable && status.role !== "viewer";
+            } }),
+        });
         const unsubscribe = useCanvasStore.subscribe((state) => {
             if (state.projectDeletions[projectId]) void session.close().catch((error) => console.error("画布退出保存失败", error));
         });
         setOpened({ project: restored, session, reloadVersion });
         return () => { unsubscribe(); void session.close().catch((error) => console.error("画布退出保存失败", error)); };
-    }, [deletionStatus, exists, hydrated, navigate, projectId, reloadVersion]);
+    }, [deletionStatus, exists, hydrated, navigate, projectId, reloadVersion, shared]);
+    if (shared && (board.unavailable || (hydrated && !exists))) return (
+        <main className="flex h-full flex-col items-center justify-center gap-4 bg-background text-foreground">
+            <p role="status">该画板不存在，或你的访问权限已撤销。</p>
+            <Button asChild variant="outline" size="sm"><a href="/canvas">返回画布列表</a></Button>
+        </main>
+    );
     if (deletionStatus) return (
         <main className="flex h-full flex-col items-center justify-center gap-4 bg-background text-foreground">
             <p role="status">{deletionStatus === "pending" ? "正在删除画布…" : "画布尚未删除完成，请重试。"}</p>
@@ -131,6 +150,9 @@ export default function CanvasPage() {
 }
 
 function InfiniteCanvasPage({ project, session }: { project: CanvasProject; session: CanvasSession }) {
+    const shared = hostedBoardScope() === project.id;
+    const { role } = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
+    const readOnly = shared && role === "viewer";
     const commandOptions = useMemo(() => ({ session, scope: Object.freeze({ ...workspaceBinding, kind: "project" as const, projectId: session.projectId, signal: session.signal }), source: { kind: "ui" as const } }), [session]);
     const commitCanvas = useCallback((ops: CanvasDocumentOp[], nodeIds?: string[]) => {
         const pending = executeCommand(canvasApply, { ops, ...(nodeIds ? { selection: { nodeIds, connectionId: null } } : {}) }, commandOptions);
@@ -1007,9 +1029,10 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
             }
         };
 
+        if (readOnly) return;
         window.addEventListener("keydown", handleKeyDown);
         return () => window.removeEventListener("keydown", handleKeyDown);
-    }, [commandOptions, copySelectedNodes, nodeInfo, pasteClipboard, redoCanvas, selectedConnectionId, session, setConnecting, undoCanvas]);
+    }, [commandOptions, copySelectedNodes, nodeInfo, pasteClipboard, readOnly, redoCanvas, selectedConnectionId, session, setConnecting, undoCanvas]);
 
     const handleConnectStart = useCallback(
         (event: ReactMouseEvent, nodeId: string, handleType: "source" | "target") => {
@@ -1097,30 +1120,31 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 
     return (
         <main className="isolate flex h-full min-h-0 overflow-hidden" style={{ background: theme.canvas.background, color: theme.node.text }}>
-            {view ? <CanvasSidePanel view={view} /> : null}
+            {view && !readOnly ? <CanvasSidePanel view={view} /> : null}
             <section className="relative min-w-0 flex-1 overflow-hidden">
-                {view ? <CanvasChrome session={session} view={view} /> : null}
+                {shared && <SharedBoardActions project={currentProject ?? project} role={role} />}
+                {view && !readOnly ? <CanvasChrome session={session} view={view} /> : null}
 
                 <InfiniteCanvas
                     containerRef={containerRef}
                     viewport={viewport}
-                    tool={canvasTool}
+                    tool={readOnly ? "pan" : canvasTool}
                     backgroundMode={currentProject!.backgroundMode}
                     onViewportChange={(next) => {
                         setViewport(next);
                         setContextMenu(null);
                     }}
                     onCanvasMouseDown={(event) => {
-                        if (!referencePickerNodeId) handleCanvasMouseDown(event);
+                        if (!readOnly && !referencePickerNodeId) handleCanvasMouseDown(event);
                     }}
                     onCanvasDeselect={referencePickerNodeId ? undefined : deselectCanvas}
                     onCanvasDoubleClick={(event) => {
-                        if (referencePickerNodeId) return;
+                        if (readOnly || referencePickerNodeId) return;
                         setContextMenu(null);
                         setNodeCreatePosition(screenToCanvas(event.clientX, event.clientY));
                     }}
                     onContextMenu={preventCanvasContextMenu}
-                    onDrop={handleDrop}
+                    onDrop={readOnly ? undefined : handleDrop}
                 >
                     <svg className="absolute left-0 top-0 h-[10000px] w-[10000px] overflow-visible" style={{ pointerEvents: "none", transform: "translateZ(0)", zIndex: 0 }}>
                         {visibleConnections.map(({ connection, from, to }) => (
@@ -1156,7 +1180,8 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                             isConnectionTarget={connectionTargetNodeId === node.id}
                             isConnecting={Boolean(connectingParams)}
                             referenceSelectionState={!referenceConnectedNodeIds ? undefined : node.id === referencePickerNodeId ? "target" : referenceConnectedNodeIds.has(node.id) || !isCanvasReferenceNode(node, nodes) ? "disabled" : "available"}
-                            showPanel={!fullscreenNode && !isNodeResizing && dialogNodeId === node.id && !selectionBox && !getNodeDefinition(node.type)?.hidePanel}
+                            readOnly={readOnly}
+                            showPanel={!readOnly && !fullscreenNode && !isNodeResizing && dialogNodeId === node.id && !selectionBox && !getNodeDefinition(node.type)?.hidePanel}
                             isGroupDropTarget={dropTargetGroupId === node.id}
                             pluginHost={pluginHost}
                             registryVersion={nodeRegistryVersion}
@@ -1171,7 +1196,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                             onResizeEnd={handleNodeResizeEnd}
                             onTitleChange={handleNodeTitleChange}
                             onSelectReference={referenceConnectedNodeIds ? selectNodeReference : undefined}
-                            onContextMenu={handleNodeContextMenu}
+                            onContextMenu={readOnly ? (event) => event.preventDefault() : handleNodeContextMenu}
                         />
                     ))}
 
@@ -1210,7 +1235,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                     onLeave={hideNodeToolbar}
                 />
 
-                {hasMultipleSelectedNodes && !selectionBox ? (
+                {!readOnly && hasMultipleSelectedNodes && !selectionBox ? (
                     <CanvasSelectionToolbar
                         nodes={selectedNodes}
                         viewport={viewport}
@@ -1218,13 +1243,13 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                     />
                 ) : null}
 
-                {fullscreenNode && renderPluginPanel(fullscreenNode)}
-                <PluginPanels />
-                {view ? <CanvasToolbar session={session} view={view} /> : null}
+                {!readOnly && fullscreenNode && renderPluginPanel(fullscreenNode)}
+                {!readOnly && <PluginPanels />}
+                {view && !readOnly ? <CanvasToolbar session={session} view={view} /> : null}
 
                 {isMiniMapOpen ? <Minimap nodes={nodes} viewport={viewport} viewportSize={size} onViewportChange={setViewport} /> : null}
 
-                {contextMenu ? (
+                {!readOnly && contextMenu ? (
                     <CanvasNodeContextMenu
                         menu={contextMenu}
                         onClose={() => setContextMenu(null)}
@@ -1233,7 +1258,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 
                 {nodeInfo ? <CanvasNodeInfoModal node={infoNode} open={Boolean(infoNode)} onClose={nodeInfo.close} /> : null}
 
-                {imageEditors}
+                {!readOnly && imageEditors}
 
                 <CanvasDialog title="图片详情" open={Boolean(imagePreview)} onClose={() => imagePreview?.close()}>
                     <div className="flex max-h-[80vh] items-center justify-center">
@@ -1275,4 +1300,73 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
             </section>
         </main>
     );
+}
+
+
+function SharedBoardActions({ project, role }: { project: CanvasProject; role?: SharedBoard["role"] }) {
+    const [view, setView] = useState<"management" | "usage" | "contents" | "conflict" | null>(null);
+    useBoardGenerationHistory(project.id);
+    const { conflict, canConfigureBilling } = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
+    const canManage = role === "owner" || role === "manager";
+    const [conflictDismissed, setConflictDismissed] = useState<string>();
+    const [reloading, setReloading] = useState(false);
+    const [error, setError] = useState("");
+    const conflictOpen = Boolean(conflict && (view === "conflict" || (view === null && conflictDismissed !== conflict.version)));
+    const latest = useQuery({
+        queryKey: ["hosted-shared-board-latest", project.id, conflict?.version],
+        queryFn: async ({ signal }) => {
+            const response = await fetchHosted(boardEndpoint(project.id) + "/document", { signal });
+            if (!response.ok) throw new Error("暂时无法读取最新版本。");
+            return await response.json() as { document: CanvasDocument; version: string };
+        },
+        enabled: conflictOpen,
+    });
+    const board = useQuery({
+        queryKey: ["hosted-shared-board", project.id],
+        queryFn: ({ signal }) => boardData<SharedBoard>(boardEndpoint(project.id), { signal }),
+        enabled: view === "management",
+    });
+    return <>
+        <div className="absolute left-4 top-16 z-[60] flex max-w-[calc(100%-32px)] flex-wrap items-center gap-2 rounded bg-background px-2 py-1 text-foreground shadow-sm">
+            <Button asChild size="sm" variant="ghost"><a href="/canvas">返回画布</a></Button>
+            {role === "viewer" && <span className="max-w-60 truncate text-sm">{project.title}</span>}
+            {conflict && <Button size="sm" variant="outline" onClick={() => { setView("conflict"); setError(""); }}>处理保存冲突</Button>}
+            {role && <span className="text-xs text-muted-foreground">{boardRoleLabels[role]}</span>}
+            <Button size="sm" variant="ghost" onClick={() => setView("contents")}>素材与对话</Button>
+            <Button size="sm" variant="ghost" onClick={() => setView("usage")}>生图额度与历史</Button>
+            {canManage && <Button size="sm" variant="ghost" onClick={() => setView("management")}>共享设置</Button>}
+        </div>
+        {view === "management" && (board.data
+            ? <BoardManagement board={{ ...board.data, role: role ?? board.data.role }} open onClose={() => setView(null)} />
+            : <CanvasDialog title="共享设置" open onClose={() => setView(null)}><p role="status">{board.isError ? "无法读取共享设置。" : "正在读取共享设置…"}</p></CanvasDialog>)}
+        {view === "usage" && <BoardUsage id={project.id} canResolve={canManage && canConfigureBilling === true} onClose={() => setView(null)} />}
+        {view === "contents" && <BoardContents id={project.id} onClose={() => setView(null)} /> }
+        {conflictOpen && <CanvasDialog title="画板保存冲突" open onClose={() => { if (!reloading) { setConflictDismissed(conflict?.version); setView(null); } }} width={560}>
+            <div className="space-y-3 text-sm">
+                <p>有成员先保存了修改。你的草稿已保留在当前画板，可以导出后再加载最新版本。</p>
+                {latest.isPending && <p role="status">正在读取最新版本…</p>}
+                {latest.data && <p className="text-muted-foreground">最新版本 · {latest.data.document.title} · {latest.data.document.nodes.length} 个节点 · {new Date(latest.data.document.updatedAt).toLocaleString("zh-CN")}</p>}
+                {(error || latest.isError) && <p role="alert" className="text-destructive">{error || "暂时无法读取最新版本。"}</p>}
+                <div className="flex flex-wrap justify-end gap-2">
+                    <Button disabled={reloading} variant="outline" data-cancel onClick={() => { setConflictDismissed(conflict?.version); setView(null); }}>保留草稿</Button>
+                    <Button disabled={reloading} variant="outline" onClick={async () => {
+                        setError("");
+                        try {
+                            const draft = useCanvasStore.getState().openProject(project.id) ?? project;
+                            const snapshot = [draft] as Parameters<typeof exportCanvasProjects>[0];
+                            await exportCanvasProjects(snapshot, draft.title + " - 冲突草稿");
+                        }
+                        catch { setError("暂时无法导出草稿，请重试。"); }
+                    }}>导出草稿</Button>
+                    {latest.data && <Button disabled={reloading} variant="destructive" onClick={async () => {
+                        setError("");
+                        setReloading(true);
+                        try { await useCanvasStore.getState().reloadProject(project.id); setView(null); }
+                        catch { setError("暂时无法加载最新版本，草稿仍保留在当前画板。"); }
+                        finally { setReloading(false); }
+                    }}>放弃草稿并加载最新版</Button>}
+                </div>
+            </div>
+        </CanvasDialog>}
+    </>;
 }

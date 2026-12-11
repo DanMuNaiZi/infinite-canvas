@@ -3,7 +3,7 @@ export const isHostedCanvas = Boolean(dashboardOrigin);
 export const hostedModelKey = "newapi-workspace";
 
 type Grant = { token: string; userId: string | number; expiresAt: number };
-const dataRoute = /^\/api\/(?:hosted\/me$|(?:storage|assets|storage-inspection)(?:\/|$)|workspace-config$|channels$|archive\/install$)/;
+const dataRoute = /^\/api\/(?:canvas\/boards(?:\/|$)|hosted\/me$|(?:storage|assets|storage-inspection)(?:\/|$)|workspace-config$|channels$|archive\/install$)/;
 const modelRoute = /^\/v1(?:beta)?\//;
 let session: { signal: AbortSignal; request: typeof fetch } | undefined;
 
@@ -66,7 +66,7 @@ export function beginHostedSession(dashboardOrigins: readonly string[], onClose:
         const response = await fetch(source ?? url, {
             ...init, headers, signal, credentials: "omit", redirect: "error", cache: "no-store",
         });
-        if (response.status === 401 && (dataRoute.test(url.pathname) || response.headers.get("X-Canvas-Session-Invalid") === "1") &&
+        if (response.status === 401 && response.headers.get("X-Canvas-Session-Invalid") === "1" &&
             (!active || active === grant || url.pathname === "/api/hosted/me")) close();
         signal.throwIfAborted();
         return response;

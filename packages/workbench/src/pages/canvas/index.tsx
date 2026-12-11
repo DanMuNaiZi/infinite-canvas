@@ -13,6 +13,8 @@ import { useProjectExport } from "@workbench/hooks/use-project-export";
 import { useCanvasProjectActions } from "@workbench/hooks/use-canvas-project-actions";
 import type { ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
+import { SharedBoardLibrary } from "./shared-boards";
 import "./canvas-library.css";
 
 export default function CanvasPage() {
@@ -116,6 +118,7 @@ export default function CanvasPage() {
                         </Button>
                     </section>
                 )}
+                {isHostedCanvas && <SharedBoardLibrary />}
             </div>
 
             <input ref={inputRef} type="file" accept="application/zip,.zip" className="hidden" onChange={(event) => void importCanvas(event.target.files?.[0])} />

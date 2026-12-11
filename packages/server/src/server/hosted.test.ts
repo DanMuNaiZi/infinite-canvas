@@ -305,3 +305,171 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     assert.equal(await (await restarted.call(media, "alice-second")).text(), "alice media");
     assert.equal((await restarted.call(media, "bob")).status, 404);
 });
+
+test("shared boards apply gateway permissions and preserve overlapping edits and private files", async (t) => {
+    const root = await mkdtemp(path.join(tmpdir(), "canvas-boards-"));
+    const webRoot = path.join(root, "web");
+    await mkdir(webRoot);
+    const internalSecret = "canvas-board-test-secret-12345678901234567890";
+    const boardId = "shared-fixture";
+    const boardPath = "/api/canvas/boards/" + boardId;
+    const internalPath = "/api/canvas/internal/boards/" + boardId;
+    const board = { id: boardId, ownerId: 7, sourceProjectId: "private-fixture", title: "Shared work", role: "owner", billingEnabled: true, active: false, state: "pending" };
+    const requestId = "11ba40f0-3b16-49e1-8c30-a087dbbcd40f";
+    const raster = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7uoAAAAASUVORK5CYII=";
+    const imageResult = { data: [{ b64_json: raster }] };
+    const viewerGrant = { userId: 22, limit: 500, used: 80, reserved: 0, expiresAt: 1800000000, enabled: true };
+    const modelFor = (userId: number) => ({ id: `model-${userId}`, object: "model", created: 1, owned_by: "fixture", supported_endpoint_types: ["image-generation"] });
+    let modelCalls = 0;
+    let viewer = true;
+    let targetRevision: string | undefined;
+    let failActivation = true;
+    const gateway = await listen(async (req, res) => {
+        const userId = req.headers.authorization === "Bearer owner" ? 7 : req.headers.authorization === "Bearer reader" ? 22 : 0;
+        const reply = (status: number, data: unknown) => res.writeHead(status, { "Content-Type": "application/json" })
+            .end(JSON.stringify(status < 400 ? { success: true, data } : { success: false, code: "BOARD_NOT_FOUND" }));
+        if (!userId) return void reply(401, null);
+        if (req.url === "/api/canvas/introspect") {
+            return void reply(200, { user_id: userId, origin: canvasOrigin, expires_at: Math.floor(Date.now() / 1000) + 60 });
+        }
+        assert.equal(req.headers["x-canvas-internal-secret"], internalSecret);
+        if (req.url === internalPath + "/models") {
+            modelCalls++;
+            assert.equal(req.method, "GET");
+            for (const name of ["cookie", "x-api-key", "x-canvas-session"]) assert.equal(req.headers[name], undefined);
+            return void res.writeHead(200, { "Content-Type": "application/json", "X-Canvas-Internal-Secret": internalSecret }).end(JSON.stringify({
+                object: "list", data: [{ ...modelFor(userId), apiKey: "fixture-private-model-key" }], token: "fixture-private-token",
+            }));
+        }
+        if (req.url === internalPath + "/generations/" + requestId) {
+            if (userId !== 7) return void reply(404, null);
+            return void reply(200, { requestId, actorId: 7, status: "settled", result: imageResult,
+                target: [boardId, "target", "slot"], targetRevision });
+        }
+        if (req.url === internalPath + "/generations") {
+            return void reply(200, userId === 7 ? [{ requestId, actorId: 7, status: "settled" }] : []);
+        }
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        if (req.url === internalPath + "/images/generations" && userId === 7) {
+            assert.equal(req.headers["idempotency-key"], requestId);
+            targetRevision = String(req.headers["x-canvas-target-revision"]);
+            assert.match(targetRevision, /^[a-f0-9]{64}$/);
+            assert.equal(JSON.parse(body).prompt, "fixture");
+            return void res.writeHead(200, { "Content-Type": "application/json", "X-Canvas-Request-ID": requestId }).end(JSON.stringify(imageResult));
+        }
+        const { action } = JSON.parse(body);
+        if (action === "list") return void reply(200, board.active ? [board] : []);
+        if (action === "sources") return void reply(200, userId === 7 ? [board] : []);
+        if (action === "grant.self") return void reply(200, { members: [], grants: userId === 22 ? [viewerGrant] : [], packageRemaining: 8000 });
+        if (action === "create") return void reply(200, board);
+        if (action === "activate") {
+            if (failActivation) return void reply(503, null);
+            board.active = true;
+            board.state = "active";
+            return void reply(200, board);
+        }
+        if (action === "resolve" && (userId === 7 || viewer)) {
+            return void reply(200, { ...board, role: userId === 7 ? "owner" : "viewer" });
+        }
+        return void reply(404, null);
+    });
+    const hosted = createHostedCanvasApp({ dataDir: path.join(root, "data"), webRoot, newApiOrigin: gateway.base,
+        canvasOrigin, dashboardOrigin, internalSecret });
+    const http = await listen(hosted.app);
+    t.after(async () => {
+        await hosted.close();
+        await http.close();
+        await gateway.close();
+        await rm(root, { recursive: true, force: true });
+    });
+    const call = (url: string, session: string, method = "GET", value?: unknown) => fetch(http.base + url, {
+        method, headers: { "X-Canvas-Session": session, ...(value !== undefined && { "Content-Type": "application/json" }) },
+        ...(value !== undefined && { body: JSON.stringify(value) }),
+    });
+    const stamp = new Date().toISOString();
+    const privateDocument = { schemaVersion: 1, id: board.sourceProjectId, title: board.title, createdAt: stamp, updatedAt: stamp, connections: [],
+        nodes: [{ id: "target", type: "image", title: "Fixture", position: { x: 0, y: 0 }, width: 200, height: 200, metadata: {
+            images: [{ id: "slot", status: "loading", content: "", naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "" }],
+        } }],
+    };
+    assert.equal((await call("/api/storage/projects/" + privateDocument.id, "owner", "PUT", { value: privateDocument, clientId: "test" })).status, 200);
+    assert.equal((await call("/api/canvas/boards", "owner", "POST", { projectId: privateDocument.id })).status, 503);
+    failActivation = false;
+    assert.deepEqual((await (await call("/api/canvas/boards", "owner")).json()).data, [{ ...board, active: true, state: "active" }]);
+    assert.equal((await call("/api/canvas/boards", "owner", "POST", { projectId: privateDocument.id })).status, 200);
+    const first = await (await call(boardPath + "/document", "owner")).json();
+    assert.equal(first.document.id, boardId);
+    assert.equal((await (await call(boardPath + "/document", "reader")).json()).role, "viewer");
+    const modelsPath = boardPath + "/v1/models";
+    assert.deepEqual(await (await call(modelsPath, "owner")).json(), { object: "list", data: [modelFor(7)] });
+    const readerModels = await fetch(http.base + modelsPath + "?userId=7", { headers: {
+        "X-Canvas-Session": "reader", "X-Canvas-Internal-Secret": "client-supplied", Authorization: "Bearer owner", Cookie: "private=fixture", "X-Api-Key": "fixture",
+    } });
+    assert.equal(readerModels.status, 200);
+    assert.deepEqual(await readerModels.json(), { object: "list", data: [modelFor(22)] });
+    assert.equal(readerModels.headers.get("x-canvas-internal-secret"), null);
+    assert.match(readerModels.headers.get("cache-control") ?? "", /no-store/);
+    assert.equal((await call(modelsPath, "")).status, 401);
+    assert.equal((await call(modelsPath, "owner", "POST", {})).status, 405);
+    assert.equal(modelCalls, 2);
+    assert.equal((await call(boardPath + "/acl", "reader")).status, 403);
+    assert.deepEqual((await (await call(boardPath + "/generation-grants", "reader")).json()).data,
+        { members: [], grants: [viewerGrant], packageRemaining: 8000 });
+    const stream = await (await call(boardPath + "/storage/events", "reader")).body?.getReader();
+    assert.ok(stream);
+    assert.match(new TextDecoder().decode((await stream.read()).value), /"type":"ready"/);
+    assert.equal((await call(boardPath + "/document", "reader", "PUT", { ...first, clientId: "reader" })).status, 403);
+    assert.equal((await call(boardPath + "/document", "owner", "PUT", { document: { ...first.document, title: "Updated" }, version: first.version, clientId: "owner" })).status, 200);
+    assert.equal((await (await call(boardPath, "reader")).json()).data.title, "Updated");
+    assert.equal((await (await call("/api/canvas/boards", "owner")).json()).data[0].title, "Updated");
+    const conflict = await call(boardPath + "/document", "owner", "PUT", { document: first.document, version: first.version, clientId: "owner" });
+    assert.equal(conflict.status, 409);
+    assert.notEqual((await conflict.json()).version, first.version);
+    assert.equal(await (await call("/api/storage/projects/" + privateDocument.id, "owner")).json(), null);
+    assert.equal((await call("/api/storage/projects/" + privateDocument.id, "owner", "PUT", { value: privateDocument, clientId: "test" })).status, 400);
+    assert.equal((await call(boardPath + "/assets/images/private-image", "reader")).status, 404);
+    const generate = (session: string) => fetch(http.base + boardPath + "/v1/images/generations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": requestId, "X-Canvas-Session": session,
+            "X-Canvas-Image-Target": JSON.stringify([boardId, "target", "slot"]) },
+        body: JSON.stringify({ prompt: "fixture" }),
+    });
+    assert.equal((await generate("reader")).status, 403);
+    const firstImageResponse = await generate("owner");
+    assert.equal(firstImageResponse.status, 200);
+    const beforeImage = firstImageResponse.headers.get("X-Canvas-Document-Before");
+    const afterImage = firstImageResponse.headers.get("X-Canvas-Document-After");
+    assert.match(beforeImage ?? "", /^[a-f0-9]{64}$/);
+    assert.notEqual(beforeImage, afterImage);
+    const rendered = await firstImageResponse.json();
+    const asset = rendered.data[0].url;
+    assert.match(asset, /^\/api\/canvas\/boards\/shared-fixture\/assets\/images\/generated-/);
+    assert.equal(rendered.data[0].b64_json, undefined);
+    assert.deepEqual(Buffer.from(await (await call(asset, "reader")).arrayBuffer()), Buffer.from(raster, "base64"));
+    assert.deepEqual(await (await generate("owner")).json(), rendered);
+    const replay = (await (await call(boardPath + "/generations/" + requestId, "owner")).json()).data;
+    assert.deepEqual(replay.result, rendered);
+    assert.equal(replay.documentBefore, beforeImage);
+    assert.equal(replay.documentAfter, afterImage);
+    const library = await (await call(boardPath + "/storage/library/state", "reader")).json();
+    assert.equal(library.value.state.assets.length, 1);
+    const latest = await (await call(boardPath + "/document", "reader")).json();
+    assert.equal(latest.document.nodes[0].metadata.images[0].status, "success");
+    assert.equal(latest.version, afterImage);
+    assert.notEqual(latest.version, first.version);
+    assert.equal((await call(asset.replace(boardPath, "/api"), "owner")).status, 404);
+    assert.deepEqual((await (await call(boardPath + "/generations", "reader")).json()).data, []);
+    assert.equal((await call(boardPath + "/generations/" + requestId, "reader")).status, 404);
+    viewer = false;
+    assert.equal((await call(boardPath + "/document", "owner", "PUT", { document: latest.document, version: latest.version, clientId: "owner" })).status, 200);
+    let closed = false;
+    while (!closed) {
+        const message = await stream.read();
+        closed = message.done;
+    }
+    assert.equal((await call(boardPath + "/document", "reader")).status, 404);
+    assert.equal((await call(asset, "reader")).status, 404);
+    assert.equal((await call(modelsPath, "reader")).status, 404);
+    assert.equal(modelCalls, 2);
+});

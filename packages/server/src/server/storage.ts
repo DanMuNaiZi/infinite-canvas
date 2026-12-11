@@ -1,4 +1,4 @@
-import express, { type Express, type Response } from "express";
+import express, { type Express, type Request, type Response } from "express";
 import type { FileHandle } from "node:fs/promises";
 import { z } from "zod";
 import type { WebSocket } from "ws";
@@ -36,7 +36,7 @@ function assetCollection(collection: string) {
     return collection;
 }
 
-export function mountStorage(app: Express, storage: FsStorage, options?: { hosted: boolean }) {
+export function mountStorage(app: Express, storage: FsStorage, options?: { hosted: boolean; authorizeAssetWrite?: (req: Request) => Promise<void> }) {
     const archiveBody = options?.hosted ? [express.raw({ type: () => true, limit: hostedAssetBytes, inflate: false })] : [];
     app.post("/api/archive/install", ...archiveBody, async (req, res) => {
         const clientId = req.headers["x-canvas-client-id"];
@@ -165,7 +165,8 @@ export function mountStorage(app: Express, storage: FsStorage, options?: { hoste
                 yield chunk;
             }
         })()) : req;
-        await storage.saveAsset(assetCollection(req.params.collection), req.params.key, source, mime, clientId);
+        await storage.saveAsset(assetCollection(req.params.collection), req.params.key, source, mime, clientId,
+            options?.authorizeAssetWrite ? () => options.authorizeAssetWrite!(req) : undefined);
         res.json({ key: req.params.key, value: { mime } });
     });
     app.delete("/api/assets/:collection/:key", async (req, res) => {

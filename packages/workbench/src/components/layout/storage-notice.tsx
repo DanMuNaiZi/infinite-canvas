@@ -9,6 +9,7 @@ import { workspaceConfigWrites } from "@workbench/stores/use-workspace-config-st
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
 import { useCanvasProjectActions } from "@workbench/hooks/use-canvas-project-actions";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
+import { getBoardStatus, hostedBoardScope, subscribeBoardStatus } from "@workbench/lib/shared-boards";
 import "./storage-notice.css";
 
 export function StorageNotice({ children }: { children: (open: boolean) => ReactNode }) {
@@ -45,7 +46,9 @@ export function StorageNotice({ children }: { children: (open: boolean) => React
     const status = projectId ? statuses[projectId] : undefined;
     const deletion = projectId ? deletions[projectId] : undefined;
     const deletionIssue = deletion === "error";
-    const projectIssue = !deletion && status === "error";
+    const board = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
+    const shared = projectId === hostedBoardScope() && Boolean(hostedBoardScope());
+    const projectIssue = !deletion && status === "error" && !(shared && board.conflict);
     const noticeKey = deletion ? deletionIssue ? `${projectId}:delete:error` : "" : projectIssue ? `${projectId}:${status}` : loadError || error?.code || "";
     const open = Boolean(noticeKey) && dismissedNotice !== noticeKey;
     const { scope, copyProject, deleteProjects, creating } = useCanvasProjectActions(`storage-notice:${projectId ?? ""}:${noticeKey}:${open}`);
@@ -88,14 +91,14 @@ export function StorageNotice({ children }: { children: (open: boolean) => React
                         {projectId && deletionIssue && <Button type="button" size="sm" variant="destructive" onClick={() => void deleteProjects([projectId])}>重试删除</Button>}
                         {projectId && projectIssue ? <>
                             <Button type="button" size="sm" variant="outline" onClick={() => void useCanvasStore.getState().flush(projectId).catch(() => undefined)}>重试保存</Button>
-                            <Button type="button" size="sm" variant="outline" disabled={creating} onClick={async () => {
+                            {!shared && <Button type="button" size="sm" variant="outline" disabled={creating} onClick={async () => {
                                 if (!scope || scope.signal.aborted) return;
                                 const id = await copyProject(projectId);
                                 if (id && !scope.signal.aborted) navigate(`/canvas/${id}`);
                             }}>
                                 {creating && <LoaderCircle aria-hidden className="size-3.5 animate-spin" />}
                                 另存为新画布
-                            </Button>
+                            </Button>}
                         </> : null}
                         {!deletionIssue && <Button type="button" size="sm" variant="destructive" onClick={() => {
                             if (projectId && projectIssue) {

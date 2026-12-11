@@ -14,6 +14,7 @@ import { hostedAssetBytes, mountStorage } from "./storage.js";
 import { mountWorkspaceConfig } from "./workspace-config.js";
 import { createStaticWeb } from "./web.js";
 import { requestSignal } from "./request-signal.js";
+import { createHostedBoards, type BoardImageArchiveOptions } from "./hosted-boards.js";
 
 type HostedOptions = {
     dataDir: string;
@@ -24,6 +25,7 @@ type HostedOptions = {
     webRoot: string;
     imageRelayOrigin?: string;
     ingressSecret?: string;
+    internalSecret?: string;
     dashboardEntry?: string;
 };
 
@@ -99,63 +101,73 @@ async function saveImageResponse(response: globalThis.Response, res: Response, s
     }
     const original = Buffer.concat(parts, size);
     try {
-        const body = JSON.parse(original.toString("utf8"));
-        const data = body?.data ?? body?.images ?? body?.results;
-        for (const item of Array.isArray(data) ? data : [data]) {
-            if (!item || typeof item !== "object") continue;
-            const encoded = item.b64_json || [item.dataUrl, item.url].find((s) => typeof s === "string" && s.startsWith("data:image/"));
-            if (typeof encoded !== "string" || !encoded) {
-                if (typeof item.url === "string" && /^https:\/\//i.test(item.url)) {
-                    const url = new URL(item.url);
-                    if (url.username || url.password) continue;
-                    const stamp = new Date().toISOString();
-                    await storage.editAssetLibrary({ remove: [], put: [{
-                        id: "generated-" + randomUUID(), kind: "image", title: "画布生成图片", source: "生成", coverUrl: url.href,
-                        createdAt: stamp, updatedAt: stamp, data: { dataUrl: url.href, bytes: 0, width: 0, height: 0, mimeType: "" },
-                    }] }, "canvas-generation");
-                    if (target) {
-                        const [projectId, nodeId, slotId] = target;
-                        await storage.attachGeneratedImage(projectId, nodeId, {
-                            id: slotId, status: "success", content: url.href,
-                            naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "",
-                        });
-                        target = undefined;
-                    }
-                }
-                continue;
-            }
-            const bytes = Buffer.from(encoded.replace(/^data:image\/[\w.+-]+;base64,/i, ""), "base64");
-            const png = bytes.length >= 24 && bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
-            const mimeType = png ? "image/png" : bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? "image/jpeg"
-                : bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP" ? "image/webp" : undefined;
-            if (!mimeType) continue;
-            const key = "generated-" + randomUUID();
-            const stamp = new Date().toISOString();
-            await storage.saveAsset("images", key, Readable.from([bytes]), mimeType, "canvas-generation");
-            try {
-                await storage.editAssetLibrary({ remove: [], put: [{
-                    id: key, kind: "image", title: "画布生成图片", source: "生成", coverUrl: "", createdAt: stamp, updatedAt: stamp,
-                    data: { storageKey: key, bytes: bytes.length, mimeType, width: png ? bytes.readUInt32BE(16) : 0, height: png ? bytes.readUInt32BE(20) : 0 },
-                }] }, "canvas-generation");
-            } catch (error) {
-                await storage.removeAsset("images", key, "canvas-generation").catch(() => undefined);
-                throw error;
-            }
-            item.url = "/api/assets/images/" + key;
-            delete item.b64_json;
-            delete item.dataUrl;
-            if (target) {
-                const [projectId, nodeId, slotId] = target;
-                await storage.attachGeneratedImage(projectId, nodeId, { id: slotId, status: "success", content: "", storageKey: key,
-                    naturalWidth: png ? bytes.readUInt32BE(16) : 0, naturalHeight: png ? bytes.readUInt32BE(20) : 0, bytes: bytes.length, mimeType });
-                target = undefined;
-            }
-        }
+        const body = await archiveImageResult(JSON.parse(original.toString("utf8")), storage, target);
         if (!res.destroyed) res.json(body);
     } catch {
         console.warn("[canvas] Could not archive a generated image; returning the original model response.");
         if (!res.destroyed) res.end(original);
     }
+}
+
+async function archiveImageResult(body: unknown, storage: FsStorage, target?: [string, string, string],
+    archive?: BoardImageArchiveOptions) {
+    if (!body || typeof body !== "object") return body;
+    const imageResponse = body as { data?: unknown; images?: unknown; results?: unknown };
+    const data = imageResponse.data ?? imageResponse.images ?? imageResponse.results;
+    const assetKey = (index: number) => "generated-" + (archive ? archive.key + "-" + index : randomUUID());
+    for (const [index, item] of (Array.isArray(data) ? data : [data]).entries()) {
+        if (!item || typeof item !== "object") continue;
+        const encoded = item.b64_json || [item.dataUrl, item.url].find((s) => typeof s === "string" && s.startsWith("data:image/"));
+        if (typeof encoded !== "string" || !encoded) {
+            if (typeof item.url === "string" && /^https:\/\//i.test(item.url)) {
+                const url = new URL(item.url);
+                if (url.username || url.password) continue;
+                const stamp = new Date().toISOString();
+                await storage.editAssetLibrary({ remove: [], put: [{
+                    id: assetKey(index), kind: "image", title: "画布生成图片", source: "生成", coverUrl: url.href,
+                    createdAt: stamp, updatedAt: stamp, data: { dataUrl: url.href, bytes: 0, width: 0, height: 0, mimeType: "" },
+                }] }, "canvas-generation");
+                if (target) {
+                    const [projectId, nodeId, slotId] = target;
+                    const version = await storage.attachGeneratedImage(projectId, nodeId, {
+                        id: slotId, status: "success", content: url.href,
+                        naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "",
+                    }, archive?.nodeVersion);
+                    if (archive) archive.version = version;
+                    target = undefined;
+                }
+            }
+            continue;
+        }
+        const bytes = Buffer.from(encoded.replace(/^data:image\/[\w.+-]+;base64,/i, ""), "base64");
+        const png = bytes.length >= 24 && bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
+        const mimeType = png ? "image/png" : bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? "image/jpeg"
+            : bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP" ? "image/webp" : undefined;
+        if (!mimeType) continue;
+        const key = assetKey(index);
+        const stamp = new Date().toISOString();
+        await storage.saveAsset("images", key, Readable.from([bytes]), mimeType, "canvas-generation");
+        try {
+            await storage.editAssetLibrary({ remove: [], put: [{
+                id: key, kind: "image", title: "画布生成图片", source: "生成", coverUrl: "", createdAt: stamp, updatedAt: stamp,
+                data: { storageKey: key, bytes: bytes.length, mimeType, width: png ? bytes.readUInt32BE(16) : 0, height: png ? bytes.readUInt32BE(20) : 0 },
+            }] }, "canvas-generation");
+        } catch (error) {
+            await storage.removeAsset("images", key, "canvas-generation").catch(() => undefined);
+            throw error;
+        }
+        item.url = (archive?.path ?? "/api/assets/images/") + key;
+        delete item.b64_json;
+        delete item.dataUrl;
+        if (target) {
+            const [projectId, nodeId, slotId] = target;
+            const version = await storage.attachGeneratedImage(projectId, nodeId, { id: slotId, status: "success", content: "", storageKey: key,
+                naturalWidth: png ? bytes.readUInt32BE(16) : 0, naturalHeight: png ? bytes.readUInt32BE(20) : 0, bytes: bytes.length, mimeType }, archive?.nodeVersion);
+            if (archive) archive.version = version;
+            target = undefined;
+        }
+    }
+    return body;
 }
 
 function imageTarget(req: Request): [string, string, string] | undefined {
@@ -249,6 +261,10 @@ export function createHostedCanvasApp(options: HostedOptions) {
     const app = express();
     const leases = new Map<number, Lease>();
     const shutdown = new AbortController();
+    if (options.internalSecret && Buffer.byteLength(options.internalSecret) < 32) throw new Error("Canvas internal secret must be at least 32 bytes.");
+    const boards = options.internalSecret ? createHostedBoards({
+        dataDir, gatewayOrigin: newApiOrigin, internalSecret: options.internalSecret, shutdown: shutdown.signal, archiveImageResult,
+    }) : undefined;
     let stopping: Promise<void> | undefined;
     let active = 0;
     let drained: (() => void) | undefined;
@@ -257,6 +273,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
         shutdown.abort();
         if (active) await new Promise<void>((resolve) => { drained = resolve; });
         for (const lease of leases.values()) await lease.closing;
+        await boards?.close();
     })();
 
     // Share only checks already in flight. A later request always observes revocation.
@@ -317,7 +334,8 @@ export function createHostedCanvasApp(options: HostedOptions) {
         })();
     }
 
-    function storageEvents(res: Response, storage: FsStorage, userId: number, expiresAt: number, grant: string, signal: AbortSignal, ip: string) {
+    function storageEvents(res: Response, storage: FsStorage, userId: number, expiresAt: number, grant: string, signal: AbortSignal, ip: string,
+        stillAllowed?: () => Promise<boolean>) {
         res.set({ "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" });
         res.flushHeaders();
         let checking = false;
@@ -330,8 +348,12 @@ export function createHostedCanvasApp(options: HostedOptions) {
             checking = true;
             try {
                 while (pending !== undefined && !signal.aborted && !res.writableEnded) {
-                    const session = await introspect(grant, signal, ip);
-                    if (!session || session.user_id !== userId) return void res.end();
+                    if (stillAllowed) {
+                        if (!await stillAllowed()) return void res.end();
+                    } else {
+                        const session = await introspect(grant, signal, ip);
+                        if (!session || session.user_id !== userId) return void res.end();
+                    }
                     const change = pending;
                     pending = undefined;
                     if (!signal.aborted && !res.writableEnded) write(change);
@@ -345,11 +367,19 @@ export function createHostedCanvasApp(options: HostedOptions) {
             pending = pending === undefined ? event : null;
             if (!checking) void notify();
         });
+        // Recheck board permissions during idle streams as well as before each event.
+        const permissionCheck = stillAllowed && setInterval(() => {
+            if (res.writableEnded) return;
+            void stillAllowed().then((allowed) => {
+                if (!allowed && !res.writableEnded) res.end();
+            }).catch(() => { if (!res.writableEnded) res.end(); });
+        }, 15000);
         const expire = setTimeout(() => res.end(), Math.min(2 ** 31 - 1, expiresAt * 1000 - Date.now()));
         const stop = () => res.end();
         signal.addEventListener("abort", stop, { once: true });
         res.once("close", () => {
             clearTimeout(expire);
+            clearInterval(permissionCheck);
             signal.removeEventListener("abort", stop);
             unsubscribe();
         });
@@ -376,8 +406,10 @@ export function createHostedCanvasApp(options: HostedOptions) {
         const pathname = req.path;
         const model = modelRoute.test(pathname);
         const storage = storageRoute.test(pathname);
+        const boardRequest = /^\/api\/canvas\/boards(?:\/|$)/.test(pathname);
         const identity = pathname === "/api/hosted/me" && req.method === "GET";
-        if (!identity && !storage && !model) return next();
+        if (!identity && !storage && !model && !boardRequest) return next();
+        if (boardRequest && !boards) return void res.sendStatus(404);
         if (shutdown.signal.aborted) return void res.sendStatus(503);
         const origin = req.get("origin");
         if (origin && origin !== canvasOrigin) return void res.sendStatus(403);
@@ -401,6 +433,18 @@ export function createHostedCanvasApp(options: HostedOptions) {
             if (!session) return void invalid();
             userId = session.user_id;
             if (identity) return void res.json({ userId });
+            if (boardRequest && boards) {
+                const actorId = userId;
+                await boards.handle(req, res, {
+                    userId: actorId, grant, ip, signal,
+                    privateStorage: async () => {
+                        lease ??= await acquire(actorId);
+                        return (await lease.account).storage;
+                    },
+                    watch: (storage, stillAllowed) => storageEvents(res, storage, actorId, session.expires_at, grant, signal, ip, stillAllowed),
+                }, next);
+                return;
+            }
             if (model) {
                 try {
                     const imageRequest = req.method === "POST" && (pathname === "/v1/images/generations" || pathname === "/v1/images/edits");
@@ -410,7 +454,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
                         const { storage } = await lease.account;
                         signal.throwIfAborted();
                         const target = imageTarget(req);
-                        const finish = target && storage.trackImageGeneration(target);
+                        const finish = target && await storage.trackPrivateImageGeneration(target);
                         try {
                             await relayModel(req, res, newApiOrigin, grant, ip, shutdown.signal, { storage, relayOrigin: imageRelayOrigin, ingress: options.ingressSecret, target });
                         } finally { finish?.(); }
@@ -419,6 +463,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
                 catch (error) {
                     if (signal.aborted) return;
                     if (res.headersSent) res.destroy();
+                    else if (error instanceof StorageError) next(error);
                     else res.sendStatus(error instanceof URIError ? 400 : 502);
                 }
                 return;
@@ -451,6 +496,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
             return void res.status(400).json({ error: { code: error.code, message: error.message } });
         }
         const status = (error as { status?: number })?.status;
+        if (status === 403) return void res.status(403).json({ error: { code: "BOARD_ACCESS_DENIED" } });
         if (status === 429) {
             const seconds = (error as { retryAfter?: string }).retryAfter;
             if (typeof seconds === "string" && /^\d+$/.test(seconds)) res.set("Retry-After", seconds);

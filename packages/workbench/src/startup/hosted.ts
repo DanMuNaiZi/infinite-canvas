@@ -12,21 +12,30 @@ import { loadWorkspaceConfig } from "../stores/use-workspace-config-store";
 import { initializeStorageInspection } from "../services/storage-inspection/runtime";
 import { createHttpStorageInspection } from "../services/storage-inspection/http";
 import { openHostedEvents } from "../lib/hosted-events";
+import { hostedSessionSignal } from "../lib/hosted-session";
+import { setHostedBoardScope, sharedBoardIdFor } from "../lib/shared-boards";
 
 async function disabledPluginOperation(): Promise<never> {
     throw new PluginError("PLUGIN_OPERATION_FAILED");
 }
 
-export async function startHosted() {
-    initializeStorage(createHttpStorage(openHostedEvents));
+export async function startHosted(userId?: string) {
+    const boardId = sharedBoardIdFor(new URL(location.href));
+    setHostedBoardScope(boardId, userId);
+    initializeStorage(createHttpStorage(openHostedEvents, boardId));
     initializeStorageInspection(createHttpStorageInspection());
     initializeWorkspaceConfig(createHttpWorkspaceConfig());
     initializeNetwork({ kind: "server", url: (url) => url });
-    initializeChannels(createHostedChannels());
+    initializeChannels(createHostedChannels(boardId));
     // Store modules capture their adapters when imported, so initialize those first.
     await Promise.all([
         loadWorkspaceConfig(),
-        import("../stores/use-config-store").then(({ loadChannelConfig }) => loadChannelConfig()),
+        import("../stores/use-config-store").then(async ({ configureHostedModels, loadChannelConfig }) => {
+            await loadChannelConfig();
+            if (!boardId) return;
+            const signal = hostedSessionSignal();
+            if (signal) void configureHostedModels(signal).catch(() => {});
+        }),
     ]);
     const { createBrowserModels } = await import("../services/api/models/browser");
     initializeModels(createBrowserModels());

@@ -6,6 +6,8 @@ import { createCallScriptSource } from "@infinite-canvas/model-runtime/call-scri
 import { useCallScriptStore } from "@workbench/stores/use-call-script-store";
 import { normalizeLocalProxyUrl, useConfigStore } from "@workbench/stores/use-config-store";
 import { fetchHostedModel, isHostedCanvas } from "@workbench/lib/hosted-session";
+import { hostedBoardScope } from "@workbench/lib/shared-boards";
+import { requestBoardImage } from "@workbench/lib/board-generation";
 import type { ModelTaskTarget } from "@infinite-canvas/shared/model-http";
 
 import type { ModelCapability } from "@infinite-canvas/shared/models";
@@ -56,7 +58,7 @@ export async function runModelCall<T = unknown>(args: RunPluginArgs & { config: 
 }
 
 /** 浏览器读取素材、上传公开链接和识别本地代理的方式。 */
-export function createBrowserScriptHost(signal?: AbortSignal, target?: ModelTaskTarget): ScriptHost {
+export function createBrowserScriptHost(signal?: AbortSignal, target?: ModelTaskTarget, action?: "image"): ScriptHost {
     const toBlob = async (source: string | Blob) => {
         if (source instanceof Blob) return source;
         try {
@@ -72,9 +74,16 @@ export function createBrowserScriptHost(signal?: AbortSignal, target?: ModelTask
     return {
         mapUrl: network.url,
         fetch: !isHostedCanvas ? undefined : (input, init) => {
-            if (target?.page !== "canvas" || !target.slotId) return fetchHostedModel(input, init);
             const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-            headers.set("X-Canvas-Image-Target", JSON.stringify([target.projectId, target.nodeId, target.slotId]));
+            if (target?.page === "canvas" && target.slotId) {
+                headers.set("X-Canvas-Image-Target", JSON.stringify([target.projectId, target.nodeId, target.slotId]));
+            }
+            const board = hostedBoardScope();
+            if (board && action === "image") {
+                const project = import("@workbench/stores/canvas/use-canvas-store");
+                return project.then(({ useCanvasStore }) => useCanvasStore.getState().flush(board))
+                    .then(() => requestBoardImage(board, input, { ...init, headers }));
+            }
             return fetchHostedModel(input, { ...init, headers });
         },
         toBlob,

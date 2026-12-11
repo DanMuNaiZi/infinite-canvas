@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useId, useLayoutEffect, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link, useLocation, useMatch } from "react-router-dom";
 import { Puzzle } from "lucide-react";
@@ -23,6 +23,8 @@ import { workspaceBinding } from "@workbench/lib/plugins/registry";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
 import { usePluginViewScope } from "@workbench/hooks/use-plugin-view-scope";
 import { isHostedCanvas } from "@workbench/lib/hosted-session";
+import { getBoardStatus, hostedBoardScope, subscribeBoardStatus } from "@workbench/lib/shared-boards";
+import { BoardPaymentDialog } from "@workbench/pages/canvas/shared-boards";
 
 const brand = <Link to="/" className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-base font-medium tracking-tight">
     <span className="size-5 bg-current" style={{ mask: "url(/logo.svg) center / contain no-repeat" }} />无限画布
@@ -56,6 +58,12 @@ export default function UserLayout({ children }: { children: ReactNode }) {
     const tools = useContext(NavigationContext);
     const { pathname } = useLocation();
     const canvas = useMatch("/canvas/:id");
+    const board = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
+    const scoped = hostedBoardScope();
+    useEffect(() => {
+        if (!scoped || canvas?.params.id === scoped) return;
+        location.replace(pathname);
+    }, [canvas?.params.id, pathname, scoped]);
     const extension = useMatch("/extensions/:pageId");
     usePluginStore((state) => state.revision);
     usePluginStore((state) => state.layoutSelection);
@@ -116,8 +124,11 @@ export default function UserLayout({ children }: { children: ReactNode }) {
             </div>
             {createPortal(children, pageRoot)}
             <StorageNotice>{(noticeOpen) => <AppConfigModal noticeOpen={noticeOpen} />}</StorageNotice>
-            <CanvasMcpBridge />
-            <AgentPanel />
+            {(!scoped || (board.role && board.role !== "viewer" && !board.unavailable)) && <>
+                <CanvasMcpBridge />
+                <AgentPanel />
+            </>}
+            {scoped && <BoardPaymentDialog />}
         </div>
     </NavigationCatalogContext.Provider>;
 }

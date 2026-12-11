@@ -71,12 +71,12 @@ async function start() {
         if (location.pathname === "/canvas" || location.pathname === "/canvas/") {
             try {
                 const last = sessionStorage.getItem(resumeKey);
-                if (last && /^[\w-]{1,128}$/.test(last)) history.replaceState(null, "", "/canvas/" + last);
+                if (last && /^[\w-]{1,128}(?:\?shared=1)?$/.test(last)) history.replaceState(null, "", "/canvas/" + last);
             } catch { /* The server library still works when browser storage is disabled. */ }
         }
         const { startHosted } = await import("@infinite-canvas/workbench/startup/hosted");
         session.signal.throwIfAborted();
-        await startHosted();
+        await startHosted(userId);
         session.signal.throwIfAborted();
         const { mountApp } = await import("./bootstrap");
         session.signal.throwIfAborted();

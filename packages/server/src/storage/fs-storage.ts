@@ -15,7 +15,8 @@ import {
 import { storageCategoryInfo, type StorageCategoryUsage, type StorageEntry, type StorageUsage } from "@infinite-canvas/shared/storage-inspection";
 import { collectStorageReferences, collectStringValues, referenceCollections, type StorageReference } from "@infinite-canvas/shared/resource-references";
 import { logger } from "../utils/logger.js";
-import { archiveResourceSchema, type ArchiveInstall, type ArchiveResource } from "@infinite-canvas/shared/work-archive";
+import { archiveResources, archiveResourceSchema, type ArchiveInstall, type ArchiveResource } from "@infinite-canvas/shared/work-archive";
+import { archiveThreadSchema } from "@infinite-canvas/shared/chat";
 import { applyAssetEdits, assetLibraryEditsSchema, type AssetLibraryEdits } from "@infinite-canvas/shared/sync-records";
 import { readDiskJson, writeDiskJson } from "./records.js";
 import { pluginSyncStorageKey, pluginSyncStoragePrefix, type PluginSyncDomainSnapshot } from "@infinite-canvas/shared/sync-data";
@@ -25,7 +26,7 @@ const directories: Record<string, string> = {
     projects: "projects", works: "works", library: "library", scripts: "scripts", state: "state", preferences: "preferences",
     imageRecords: "records/image", videoRecords: "records/video", audioRecords: "records/audio", agentRecords: "records/agent", chats: "chats",
     images: "assets/images", previews: "assets/previews", media: "assets/media", privateChannels: "private/channels", privateConfig: "private/config", task: "private/task",
-    generatedImages: "private/generated-images",
+    generatedImages: "private/generated-images", publishedProjects: "private/published-projects", boardImageTargets: "private/board-image-targets", boardImageResults: "private/board-image-results",
 };
 export const publicStorageCollections = ["projects", "works", "library", "scripts", "state", "preferences", "imageRecords", "videoRecords", "audioRecords", "agentRecords", "chats", "images", "previews", "media"] as const;
 const binaryDirectories = ["assets/images", "assets/previews", "assets/media"];
@@ -152,14 +153,17 @@ export class FsStorage {
     }
 
     async read<T = unknown>(collection: string, key: string) {
+        if (collection === "projects" && await this.isPublishedProject(key)) return null;
         const record = await readDiskJson<StorageRecord<T>>(this.recordPath(collection, key));
         if (this.hosted && collection === "projects" && record?.value) await this.restoreGeneratedImages(record.value as unknown as CanvasDocument, true);
         return record;
     }
 
     async list(collection: string) {
-        const records = (await readRows(this.collectionPath(collection))).map(({ row }) => row);
+        let records = (await readRows(this.collectionPath(collection))).map(({ row }) => row);
         if (this.hosted && collection === "projects") {
+            const published = new Set((await this.list("publishedProjects")).map(({ key }) => key));
+            records = records.filter(({ key }) => !published.has(key));
             await Promise.all(records.map((r) => r.value && this.restoreGeneratedImages(r.value as CanvasDocument, true)));
         }
         return records;
@@ -286,6 +290,7 @@ export class FsStorage {
         return this.commit(async () => {
             const { target } = install;
             const [collection, key] = target.kind === "canvas" ? ["projects", target.document.id] : ["works", target.work.workId];
+            if (collection === "projects" && await this.isPublishedProject(key)) throw new StorageError("STORAGE_INVALID");
             if ((await this.read(collection, key))?.value) return;
             for (const { resource, blob } of install.files) {
                 const owner = resource.collection === "plugin-files" ? `plugin-files:${resource.owner}` : resource.collection;
@@ -365,6 +370,7 @@ export class FsStorage {
 
     deleteProject(key: string, deletion: ProjectDeletion, clientId: string) {
         return this.commit(async () => {
+            if (await this.isPublishedProject(key)) throw new StorageError("STORAGE_INVALID");
             if (!projectDeletionSchema.safeParse(deletion).success || (deletion.expectedDocument && deletion.expectedDocument.id !== key)) throw new StorageError("STORAGE_INVALID");
             const current = await this.read<CanvasDocument>("projects", key);
             if (deletion.deletedAt !== undefined) {
@@ -386,6 +392,7 @@ export class FsStorage {
         return this.commit(async () => {
             let updatedAt: string | undefined;
             if (collection === "projects" && value !== null) {
+                if (await this.isPublishedProject(key)) throw new StorageError("STORAGE_INVALID");
                 const result = canvasDocumentSchema.safeParse(value);
                 if (!result.success || result.data.id !== key) throw new StorageError("STORAGE_INVALID");
                 value = serializeCanvasDocument(value as CanvasDocument);
@@ -400,6 +407,105 @@ export class FsStorage {
         });
     }
 
+    async isPublishedProject(key: string) {
+        return this.hosted && (await this.read<string>("publishedProjects", key))?.value != null;
+    }
+
+    async readPublication(key: string) {
+        const [source, marker] = await Promise.all([
+            readDiskJson<StorageRecord<CanvasDocument>>(this.recordPath("projects", key)),
+            this.read<string>("publishedProjects", key),
+        ]);
+        return { document: source?.value, boardId: marker?.value };
+    }
+
+    async readBoardDocument(key: string) {
+        const document = (await this.read<CanvasDocument>("projects", key))?.value;
+        return document ? { document, version: this.boardDocumentVersion(document) } : null;
+    }
+
+    private boardDocumentVersion(document: CanvasDocument) {
+        const snapshot = serializeCanvasDocument(document);
+        for (const node of snapshot.nodes) {
+            for (const image of node.metadata?.images ?? []) delete image.hostedPending;
+        }
+        return createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
+    }
+
+    saveBoardDocument(key: string, document: CanvasDocument, expectedVersion: string, clientId: string) {
+        if (document.id !== key) throw new StorageError("STORAGE_INVALID");
+        return this.commit(async () => {
+            const current = await this.readBoardDocument(key);
+            if (!current || current.version !== expectedVersion) return { saved: false as const, version: current?.version };
+            const record = await this.replace("projects", {
+                key, value: serializeCanvasDocument({ ...document, updatedAt: nextRecordUpdatedAt(current.document.updatedAt) }),
+            }, clientId);
+            const saved = record.value as CanvasDocument;
+            return { saved: true as const, document: saved, version: this.boardDocumentVersion(saved) };
+        });
+    }
+
+    publishProject(sourceId: string, boardId: string, destination: FsStorage, title: string) {
+        return this.commit(async () => {
+            const published = await this.read<string>("publishedProjects", sourceId);
+            if (published?.value === boardId) {
+                if (!await destination.readBoardDocument(boardId)) throw new StorageError("STORAGE_UNAVAILABLE");
+                return;
+            }
+            if (published?.value) throw new StorageError("STORAGE_INVALID");
+            if ([...this.activeGenerations.keys()].some((key) => (JSON.parse(key) as string[])[0] === sourceId)) {
+                throw Object.assign(new Error("An image is being generated for this project."), { status: 409 });
+            }
+            const source = (await this.read<CanvasDocument>("projects", sourceId))?.value;
+            if (!source) throw new StorageError("STORAGE_INVALID");
+            const document = { ...source, id: boardId, title };
+            const threads = (await this.list("chats")).flatMap(({ value }) => {
+                const thread = archiveThreadSchema.safeParse(value);
+                return thread.success && thread.data.projectId === sourceId ? [{ ...thread.data, projectId: boardId }] : [];
+            });
+            for (const resource of archiveResources({ kind: "canvas", document, threads }).values()) {
+                const collection = resource.collection === "plugin-files" ? "plugin-files:" + resource.owner : resource.collection;
+                const asset = await this.openAsset(collection, resource.key);
+                if (!asset) throw new StorageError("STORAGE_INVALID");
+                try {
+                    await destination.saveAsset(collection, resource.key, asset.handle.createReadStream({ autoClose: false }), asset.mime, "board-publication");
+                } finally { await asset.handle.close(); }
+            }
+            for (const thread of threads) await destination.save("chats", thread.id, thread, "board-publication");
+            await destination.save("projects", boardId, document, "board-publication");
+            await this.replace("publishedProjects", { key: sourceId, value: boardId }, "board-publication");
+            this.notify("projects", sourceId, "board-publication");
+        });
+    }
+
+    trackPrivateImageGeneration(target: [string, string, string]) {
+        return this.commit(async () => {
+            if (await this.isPublishedProject(target[0])) throw new StorageError("STORAGE_INVALID");
+            return this.trackImageGeneration(target);
+        });
+    }
+
+    rememberBoardImageTarget(requestKey: string, target: [string, string, string] | undefined) {
+        return this.commit(async () => {
+            const stored = await this.read<{ target?: [string, string, string]; revision?: string }>("boardImageTargets", requestKey);
+            if (stored?.value) {
+                if (!isDeepStrictEqual(stored.value.target, target)) throw new StorageError("STORAGE_INVALID");
+                return stored.value.revision;
+            }
+            const node = target && (await this.readBoardDocument(target[0]))?.document.nodes.find((entry) => entry.id === target[1]);
+            const slot = node && target && node.metadata?.images?.find((entry) => entry.id === target[2]);
+            const revision = node && slot ? this.boardNodeVersion(node) : undefined;
+            await this.replace("boardImageTargets", { key: requestKey, value: { target, revision } }, "canvas-generation");
+            return revision;
+        });
+    }
+
+    private boardNodeVersion(node: CanvasDocument["nodes"][number]) {
+        const normalized = structuredClone(node);
+        for (const image of normalized.metadata?.images ?? []) delete image.hostedPending;
+        return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+    }
+
     editAssetLibrary(edits: AssetLibraryEdits, clientId: string) {
         const change = assetLibraryEditsSchema.safeParse(structuredClone(edits));
         if (!change.success) return Promise.reject(new StorageError("STORAGE_INVALID"));
@@ -409,33 +515,41 @@ export class FsStorage {
         });
     }
 
-    private async writeAsset(collection: string, key: string, source: Readable, mime: string, clientId: string) {
+    private async writeAsset(collection: string, key: string, source: Readable, mime: string, clientId: string, beforeCommit?: () => Promise<void>) {
         if (!isBinary(collection)) throw new StorageError("STORAGE_INVALID");
         const target = this.binaryPath(collection, key, mime), temporary = `${target}.${randomUUID()}.tmp`;
         await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
         try {
             await pipeline(source, createWriteStream(temporary, { mode: 0o600 }));
+            await beforeCommit?.();
             await rename(temporary, target);
         } finally { await rm(temporary, { force: true }); }
         await writeDiskJson(this.recordPath(collection, key), { key, value: { mime } });
         this.notify(collection, key, clientId);
     }
 
-    saveAsset(collection: string, key: string, source: Readable, mime: string, clientId: string) {
-        return this.commit(() => this.writeAsset(collection, key, source, mime, clientId));
+    saveAsset(collection: string, key: string, source: Readable, mime: string, clientId: string, beforeCommit?: () => Promise<void>) {
+        return this.commit(() => this.writeAsset(collection, key, source, mime, clientId, beforeCommit));
     }
 
-    attachGeneratedImage(projectId: string, nodeId: string, image: CanvasNodeImage) {
+    attachGeneratedImage(projectId: string, nodeId: string, image: CanvasNodeImage, expectedNodeVersion?: string) {
         return this.commit(async () => {
             const record = await this.read<CanvasDocument>("projects", projectId);
             const document = record?.value;
             if (record && !document) return;
+            if (expectedNodeVersion !== undefined) {
+                const node = document?.nodes.find((entry) => entry.id === nodeId);
+                const slot = node?.metadata?.images?.find((entry) => entry.id === image.id);
+                if (!node || !slot || this.boardNodeVersion(node) !== expectedNodeVersion) return;
+            }
             const previous = await this.read<{ nodeId: string; image: CanvasNodeImage }[]>("generatedImages", projectId);
             const saved = (previous?.value ?? []).filter((entry) => entry.nodeId !== nodeId || entry.image.id !== image.id);
+            const before = expectedNodeVersion && document ? this.boardDocumentVersion(document) : undefined;
             await writeDiskJson(this.recordPath("generatedImages", projectId), { key: projectId, value: [...saved, { nodeId, image }] });
             if (!record || !document || !document.nodes.some((n) => n.id === nodeId && n.metadata?.images?.some((s) => s.id === image.id))) return;
-            document.updatedAt = new Date().toISOString();
-            await this.replace("projects", { ...record, value: serializeCanvasDocument(document) }, "canvas-generation");
+            document.updatedAt = nextRecordUpdatedAt(document.updatedAt);
+            const updated = await this.replace("projects", { ...record, value: serializeCanvasDocument(document) }, "canvas-generation");
+            if (before) return { before, after: this.boardDocumentVersion(updated.value as CanvasDocument) };
         });
     }
 

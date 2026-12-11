@@ -1,6 +1,7 @@
 import type { ModelChannel } from "@infinite-canvas/shared/channels";
 import { ModelExecutionError } from "@infinite-canvas/shared/model-http";
-import { fetchHostedModel, hostedModelKey } from "@workbench/lib/hosted-session";
+import { fetchHosted, fetchHostedModel, hostedModelKey } from "@workbench/lib/hosted-session";
+import { boardEndpoint } from "@workbench/lib/shared-boards";
 import { createHttpChannels } from "./http";
 import type { ChannelAdapter } from "./runtime";
 
@@ -11,23 +12,40 @@ export function canonicalHostedChannels(channels: ModelChannel[] = []): ModelCha
     ] }];
 }
 
-export function createHostedChannels(): ChannelAdapter {
+export function createHostedChannels(boardId?: string): ChannelAdapter {
     const http = createHttpChannels();
+    let sharedChannels: ModelChannel[] | undefined;
     return {
-        async load() { return canonicalHostedChannels(await http.load() ?? []); },
-        async save(channels) { return canonicalHostedChannels(await http.save(canonicalHostedChannels(channels))); },
+        async load() {
+            if (sharedChannels) return sharedChannels;
+            const current = canonicalHostedChannels(await http.load() ?? []);
+            if (!boardId) return current;
+            const [channel] = current;
+            const [group] = channel.groups;
+            sharedChannels = [{ ...channel, groups: [{ ...group, models: group.models.filter((model) => model.capability !== "image") }] }];
+            return sharedChannels;
+        },
+        async save(channels) {
+            const next = canonicalHostedChannels(channels);
+            if (boardId) {
+                sharedChannels = next;
+                return next;
+            }
+            return canonicalHostedChannels(await http.save(next));
+        },
         async listModels(channel, group, format, signal) {
             try {
-                const endpoint = format === "gemini" ? "/v1beta/models" : "/v1/models";
-                const response = await fetchHostedModel(endpoint, { signal });
+                const gemini = !boardId && format === "gemini";
+                const response = boardId ? await fetchHosted(boardEndpoint(boardId) + "/v1/models", { signal })
+                    : await fetchHostedModel(gemini ? "/v1beta/models" : "/v1/models", { signal });
                 if (response.status === 401 || response.status === 403) throw new ModelExecutionError("MODEL_LIST_AUTH");
                 if (response.status === 429) throw new ModelExecutionError("MODEL_LIST_LIMITED");
                 if (!response.ok) throw new ModelExecutionError("MODEL_LIST_FAILED");
                 const data = await response.json();
-                const entries = format === "gemini" ? data.models : data.data;
+                const entries = gemini ? data.models : data.data;
                 if (!Array.isArray(entries)) throw new ModelExecutionError("MODEL_LIST_FAILED");
                 const names: string[] = entries.map((item) => {
-                    const name = format === "gemini" ? item?.name?.replace(/^models\//, "") : item?.id;
+                    const name = gemini ? item?.name?.replace(/^models\//, "") : item?.id;
                     if (typeof name !== "string" || !name.trim()) throw new ModelExecutionError("MODEL_LIST_FAILED");
                     return name;
                 });

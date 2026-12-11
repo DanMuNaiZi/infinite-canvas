@@ -29,9 +29,12 @@ export const openHostedEvents: typeof openLocalSocket = (path, onMessage, onClos
                 reader.releaseLock();
             }
         } catch {
-            if (!signal.aborted) onClose();
+            if (!signal.aborted && !path.startsWith("/api/canvas/boards/")) onClose();
         }
-        if (!signal.aborted) retry = setTimeout(connect, 3000);
+        if (!signal.aborted) {
+            if (path.startsWith("/api/canvas/boards/")) onClose();
+            retry = setTimeout(connect, 3000);
+        }
     }
     void connect();
     return () => controller.abort();

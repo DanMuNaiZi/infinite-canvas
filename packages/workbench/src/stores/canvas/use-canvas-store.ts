@@ -60,7 +60,7 @@ function changeTombstone(markers: CanvasDeletedProject[], id: string, next?: Can
     return current.deletedAt === next.deletedAt ? markers : markers.map((item) => item.id === id ? next : item);
 }
 
-export function createCanvasStore(projects: StorageAdapter["projects"], preferences: StorageCollection) {
+export function createCanvasStore(projects: StorageAdapter["projects"] & { acceptBaseline?(document: CanvasDocument): void }, preferences: StorageCollection) {
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
     const dirty = new Map<string, ProjectWrite>();
     const pending = new Map<string, { snapshot: ProjectWrite; promise: Promise<void> }>();
@@ -315,6 +315,7 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
     function showStoredProject(id: string, document: CanvasDocument | null, restored: CanvasProject | null, marker?: CanvasDeletedProject, finishDeletion = false) {
         commits.delete(id);
         saved.set(id, JSON.stringify(document));
+        if (document) projects.acceptBaseline?.(document);
         store.setState((state) => ({
             projects: restored ? [restored, ...state.projects.filter((project) => project.id !== id)] : state.projects.filter((project) => project.id !== id),
             projectDeletions: finishDeletion ? Object.fromEntries(Object.entries(state.projectDeletions).filter(([key]) => key !== id))
@@ -360,7 +361,11 @@ export function createCanvasStore(projects: StorageAdapter["projects"], preferen
                     saveStatus[id] = deletedIds.has(id) ? "error" : "saved";
                 });
                 for (const project of state.projects) if (!keep(project.id) && !loadedIds.has(project.id)) saved.set(project.id, "null");
-                for (const document of documents) if (loadedIds.has(document.id)) saved.set(document.id, JSON.stringify(document));
+                for (const document of documents) {
+                    if (!loadedIds.has(document.id)) continue;
+                    saved.set(document.id, JSON.stringify(document));
+                    projects.acceptBaseline?.(document);
+                }
                 set({ projects: visible.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), deletedProjects, projectDeletions, saveStatus, hydrated: true, loadError: "" });
             })().catch(() => {
                 set({ loadError: "画布暂时无法读取，请确认保存位置可用后重试。" });

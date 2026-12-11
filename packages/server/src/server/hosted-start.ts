@@ -21,6 +21,7 @@ const hosted = createHostedCanvasApp({
     additionalDashboardOrigins: process.env.CANVAS_ADDITIONAL_DASHBOARD_ORIGINS?.split(",").map((origin) => origin.trim()).filter(Boolean),
     webRoot,
     ingressSecret: process.env.CANVAS_INGRESS_SECRET,
+    internalSecret: process.env.CANVAS_INTERNAL_SECRET,
     imageRelayOrigin: process.env.CANVAS_PRIMARY_IMAGE_RELAY_URL,
     dashboardEntry: process.env.CANVAS_DASHBOARD_ENTRY,
 });
