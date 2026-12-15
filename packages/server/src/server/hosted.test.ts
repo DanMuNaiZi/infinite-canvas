@@ -496,7 +496,7 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
         assert.equal(rejected.status, 403);
         const { error } = await rejected.json();
         assert.equal(error.code, "BOARD_IMAGE_GRANT_REQUIRED");
-        assert.match(error.message, /用户 7.*共享设置 → 生图授权.*上限设为 0/);
+        assert.match(error.message, /用户 7.*共享设置 → 成员.*按 ID 授权生图.*上限设为 0/);
     }
     assert.equal(imagePostCount, 3);
     assert.equal(ownGrantChecks, existingGrantChecks + 3);

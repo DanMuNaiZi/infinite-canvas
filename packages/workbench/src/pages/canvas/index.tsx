@@ -18,6 +18,7 @@ import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { isHostedCanvas } from "@workbench/lib/hosted-session";
 import { sharedBoardListQuery } from "@workbench/lib/shared-boards";
 import { SharedBoardLibrary } from "./shared-boards";
+import { BoardManagement } from "./components/board-management";
 import "./canvas-library.css";
 
 export default function CanvasPage() {
@@ -30,6 +31,7 @@ export default function CanvasPage() {
     const autoOpenRef = useRef<ScopeBinding | null>(null);
     const [failedAutoScope, setFailedAutoScope] = useState<ScopeBinding | null>(null);
     const [titleFilter, setTitleFilter] = useState("");
+    const [manageId, setManageId] = useState<string>();
     const hydrated = useCanvasStore((state) => state.hydrated);
     const projects = useCanvasStore((state) => state.projects);
     const selectedIds = useCanvasUiStore((state) => state.selectedProjectIds);
@@ -125,7 +127,8 @@ export default function CanvasPage() {
                     ) : matchingProjects.length || matchingBoards.length ? (
                         <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
                             {matchingProjects.map((project) => <CanvasProjectCard key={project.id} project={project} />)}
-                            {matchingBoards.map((board) => <SharedCanvasProjectCard key={board.id} board={board} />)}
+                            {matchingBoards.map((board) => <SharedCanvasProjectCard key={board.id} board={board}
+                                onManage={sharedBoards.data?.canManageSharing ? () => setManageId(board.id) : undefined} />)}
                         </div>
                     ) : titleQuery && (privateProjects.length || ownedBoards.length) ? (
                         <p role="status" className="border-y border-border py-12 text-center text-sm text-muted-foreground">没有符合搜索条件的画布</p>
@@ -139,7 +142,8 @@ export default function CanvasPage() {
                         </div>
                     ) : null}
                 </section>
-                {isHostedCanvas && <SharedBoardLibrary />}
+                {isHostedCanvas && <SharedBoardLibrary onManage={setManageId} />}
+                {manageId && sharedBoards.data?.canManageSharing && <BoardManagement id={manageId} onClose={() => setManageId(undefined)} />}
             </div>
 
             <input ref={inputRef} type="file" accept="application/zip,.zip" className="hidden" onChange={(event) => void importCanvas(event.target.files?.[0])} />

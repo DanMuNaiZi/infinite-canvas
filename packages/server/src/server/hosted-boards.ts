@@ -336,7 +336,7 @@ export function createHostedBoards(options: {
                 if (result?.error?.code === "CANVAS_NOT_FOUND" && await lacksImageGrant(auth, board.id).catch(() => false)) {
                     return void res.status(403).json({ error: {
                         code: "BOARD_IMAGE_GRANT_REQUIRED",
-                        message: `用户 ${auth.userId} 缺少有效的生图授权。请联系画板管理员在「共享设置 → 生图授权」中设置额度和到期时间。板主也需授权。上限设为 0 时，需确认后才能用个人余额或普通订阅。`,
+                        message: `用户 ${auth.userId} 缺少有效的生图授权。请画板管理员在「共享设置 → 成员」中点「按 ID 授权生图」，填写额度和到期时间。板主也需授权。上限设为 0 时，需确认后才能用个人余额或普通订阅。`,
                     } });
                 }
                 return sendGateway(res, response, result);

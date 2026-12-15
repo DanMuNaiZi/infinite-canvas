@@ -80,8 +80,9 @@ import { ConnectionCreateMenu, NodeCreateMenu, type PendingConnectionCreate } fr
 import { CanvasNodeType, type CanvasDocument, type CanvasNodeData, type CanvasNodeMetadata, type Position } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { type ConnectionHandle, type ContextMenuState, type SelectionBox, type ViewportTransform } from "@workbench/types/canvas";
 import { pasteSystemClipboard } from "./clipboard";
-import { boardData, boardEndpoint, boardRoleLabels, canManageBoard, getBoardStatus, hostedBoardScope, subscribeBoardStatus, type SharedBoard } from "@workbench/lib/shared-boards";
-import { BoardContents, BoardManagement, BoardUsage, useBoardGenerationHistory } from "./shared-boards";
+import { boardEndpoint, boardRoleLabels, canManageBoard, getBoardStatus, hostedBoardScope, subscribeBoardStatus, type SharedBoard } from "@workbench/lib/shared-boards";
+import { BoardContents, BoardUsage, useBoardGenerationHistory } from "./shared-boards";
+import { BoardManagement } from "./components/board-management";
 import { exportCanvasProjects } from "@workbench/lib/canvas/canvas-export";
 import { useQuery } from "@tanstack/react-query";
 
@@ -1322,11 +1323,6 @@ function SharedBoardActions({ project, role }: { project: CanvasProject; role?: 
         },
         enabled: conflictOpen,
     });
-    const board = useQuery({
-        queryKey: ["hosted-shared-board", project.id],
-        queryFn: ({ signal }) => boardData<SharedBoard>(boardEndpoint(project.id), { signal }),
-        enabled: canManage && view === "management",
-    });
     return <>
         <div className="absolute left-4 top-16 z-[60] flex max-w-[calc(100%-32px)] flex-wrap items-center gap-2 rounded bg-background px-2 py-1 text-foreground shadow-sm">
             <Button asChild size="sm" variant="ghost"><Link to="/canvas">返回画布</Link></Button>
@@ -1337,9 +1333,7 @@ function SharedBoardActions({ project, role }: { project: CanvasProject; role?: 
             <Button size="sm" variant="ghost" onClick={() => setView("usage")}>生图额度与历史</Button>
             {canManage && <Button size="sm" variant="ghost" onClick={() => setView("management")}>共享设置</Button>}
         </div>
-        {canManage && view === "management" && (board.data
-            ? <BoardManagement board={board.data} open onClose={() => setView(null)} />
-            : <CanvasDialog title="共享设置" open onClose={() => setView(null)}><p role="status">{board.isError ? "无法读取共享设置。" : "正在读取共享设置…"}</p></CanvasDialog>)}
+        {canManage && view === "management" && <BoardManagement id={project.id} onClose={() => setView(null)} />}
         {view === "usage" && <BoardUsage id={project.id} canResolve={canManage && canConfigureBilling === true} onClose={() => setView(null)} />}
         {view === "contents" && <BoardContents id={project.id} onClose={() => setView(null)} /> }
         {conflictOpen && <CanvasDialog title="画板保存冲突" open onClose={() => { if (!reloading) { setConflictDismissed(conflict?.version); setView(null); } }} width={560}>

@@ -1,10 +1,8 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
 import { answerBoardQuote, getBoardPaymentQuotes, subscribeBoardPaymentQuotes, readBoardGeneration, type BoardGeneration } from "@workbench/lib/board-generation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRight, Share2, Users } from "lucide-react";
+import { ChevronRight, Settings2, Share2, Users } from "lucide-react";
 import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
-import { Input } from "@infinite-canvas/plugin-sdk/ui/input";
 import { CanvasDialog } from "@workbench/components/canvas/canvas-dialog";
 import { storage } from "@workbench/services/storage/runtime";
 import { useAssetStore, type Asset } from "@workbench/stores/use-asset-store";
@@ -12,12 +10,12 @@ import { readImageBlob } from "@workbench/services/image-storage";
 import { readMediaBlob } from "@workbench/services/file-storage";
 import type { ArchiveThread } from "@infinite-canvas/shared/chat";
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
-import { boardData, boardEndpoint, boardJson, boardRoleLabels, boardsEndpoint, canManageBoard, getBoardStatus, hostedBoardActor, sharedBoardListQuery, sharedBoardRoute, subscribeBoardStatus, type BoardGrant, type BoardMember, type BoardMembers, type SharedBoard } from "@workbench/lib/shared-boards";
+import { boardData, boardEndpoint, boardJson, boardRoleLabels, boardsEndpoint, canManageBoard, getBoardStatus, hostedBoardActor, sharedBoardListQuery, sharedBoardRoute, subscribeBoardStatus, type BoardMembers, type SharedBoard } from "@workbench/lib/shared-boards";
 
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "操作失败，请重试。";
 const quota = new Intl.NumberFormat("zh-CN");
 
-export function SharedBoardLibrary() {
+export function SharedBoardLibrary({ onManage }: { onManage: (id: string) => void }) {
     const client = useQueryClient();
     const boards = useQuery(sharedBoardListQuery);
     const projects = useCanvasStore((state) => state.projects);
@@ -60,6 +58,9 @@ export function SharedBoardLibrary() {
                     <span className="text-sm text-muted-foreground">{boardRoleLabels[board.role]}</span>
                     <ChevronRight className="size-4" aria-hidden />
                 </a>
+                {canManageBoard({ ...board, canManageSharing }) && <Button size="sm" variant="ghost" onClick={() => onManage(board.id)}>
+                    <Settings2 />共享设置
+                </Button>}
             </li>)}
         </ul> : <p className="text-sm text-muted-foreground">暂无共享画板。</p>}
         <CanvasDialog open={publishOpen && canManageSharing} onClose={() => { if (!publishing) setPublishOpen(false); }} title="共享我的画布" width={520}>
@@ -78,115 +79,6 @@ export function SharedBoardLibrary() {
             </form>
         </CanvasDialog>
     </section>;
-}
-
-export function BoardManagement({ board, open, onClose }: { board: SharedBoard; open: boolean; onClose: () => void }) {
-    const navigate = useNavigate();
-    const client = useQueryClient();
-    const base = boardEndpoint(board.id);
-    const memberKey = ["hosted-board-members", board.id] as const;
-    const canManage = canManageBoard(board);
-    const members = useQuery({ queryKey: memberKey, queryFn: ({ signal }) => boardData<BoardMembers>(base + "/acl", { signal }), enabled: open && canManage });
-    const [subjectKind, setSubjectKind] = useState<BoardMember["subjectKind"]>("user");
-    const [subject, setSubject] = useState("");
-    const [role, setRole] = useState<BoardMember["role"]>("viewer");
-    const [userId, setUserId] = useState("");
-    const [limit, setLimit] = useState("");
-    const [expires, setExpires] = useState("");
-    const [busy, setBusy] = useState(false);
-    const [error, setError] = useState("");
-    const [confirmDelete, setConfirmDelete] = useState(false);
-
-    async function update(route: string, method: string, value: unknown) {
-        if (!canManage || busy) return;
-        setBusy(true);
-        setError("");
-        try {
-            await boardData(base + route, boardJson(method, value));
-            if (route === "" && method === "DELETE") { navigate("/canvas", { replace: true }); return; }
-            await client.invalidateQueries({ queryKey: memberKey });
-            if (route === "" && method === "PATCH") await client.invalidateQueries({ queryKey: ["hosted-shared-board", board.id] });
-        } catch (failure) {
-            setError(errorMessage(failure));
-        } finally { setBusy(false); }
-    }
-
-    function grant(event: FormEvent) {
-        event.preventDefault();
-        const expiresAt = Math.floor(new Date(expires).getTime() / 1000);
-        if (!Number.isSafeInteger(Number(userId)) || !Number.isSafeInteger(Number(limit)) || !Number.isSafeInteger(expiresAt) || expiresAt <= Math.floor(Date.now() / 1000)) {
-            setError("请输入有效的用户 ID、额度和未来时间。");
-            return;
-        }
-        void update("/generation-grants", "PUT", { userId: Number(userId), limit: Number(limit), expiresAt });
-    }
-
-    function editGrant(item: BoardGrant) {
-        setUserId(String(item.userId));
-        setLimit(String(item.limit));
-        const date = new Date(item.expiresAt * 1000);
-        date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
-        setExpires(date.toISOString().slice(0, 16));
-    }
-
-    return <CanvasDialog open={open} onClose={() => { if (!busy) { onClose(); setConfirmDelete(false); } }} title="共享设置" width={640}>
-        <div className="space-y-5 text-sm">
-            {!canManage && <p role="status">当前账号没有管理此画板的权限。</p>}
-            {!!error && <p role="alert" className="text-destructive">{error}</p>}
-            {members.isError && <p role="alert" className="text-destructive">{errorMessage(members.error)}</p>}
-            {canManage && members.isPending && <p role="status" className="text-muted-foreground">正在读取成员…</p>}
-            {board.canConfigureBilling && canManage && <section className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
-                <div><h3 className="font-semibold">无限画布专包计费</h3><p className="text-muted-foreground">{board.billingEnabled ? "已启用" : "尚未启用"}</p></div>
-                <Button size="sm" type="button" variant="outline" disabled={busy} onClick={() => void update("", "PATCH", { enabled: !board.billingEnabled })}>
-                    {board.billingEnabled ? "停用专包计费" : "启用专包计费"}
-                </Button>
-            </section>}
-            {canManage && <section className="space-y-2">
-                <h3 className="font-semibold">成员权限</h3>
-                <form onSubmit={(event) => {
-                    event.preventDefault();
-                    const target = subject.trim();
-                    if (target) void update("/acl", "PUT", { subjectKind, subject: target, role });
-                }} className="flex flex-wrap items-end gap-2">
-                    <label className="grid gap-1">授权对象<select className="h-9 rounded-md border border-border bg-background px-2" value={subjectKind} onChange={(event) => setSubjectKind(event.target.value as BoardMember["subjectKind"])}><option value="user">用户</option><option value="group">New API 分组</option></select></label>
-                    <label className="grid flex-1 gap-1">{subjectKind === "user" ? "用户 ID" : "分组名称"}<Input required value={subject} onChange={(event) => setSubject(event.target.value)} inputMode={subjectKind === "user" ? "numeric" : undefined} pattern={subjectKind === "user" ? "[1-9][0-9]*" : undefined} /></label>
-                    <label className="grid gap-1">权限<select className="h-9 rounded-md border border-border bg-background px-2" value={role} onChange={(event) => setRole(event.target.value as BoardMember["role"])}><option value="viewer">查看者</option><option value="editor">编辑者</option>{board.role === "owner" && <option value="manager">管理员</option>}</select></label>
-                    <Button disabled={busy} type="submit">保存权限</Button>
-                </form>
-                {role === "manager" && <p className="text-muted-foreground">画板管理员还需要主站的「管理画布共享」权限，才能管理成员和额度。</p>}
-                <ul className="divide-y divide-border">
-                    {members.data?.members.map((member) => <li key={member.subjectKind + ":" + member.subject} className="flex items-center justify-between gap-2 py-2">
-                        <span className="min-w-0 break-words">{member.subjectKind === "user" ? "用户 " : "分组 "}{member.subject} · {boardRoleLabels[member.role]}</span>
-                        {(member.role !== "manager" || board.role === "owner") && <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void update("/acl", "DELETE", { subjectKind: member.subjectKind, subject: member.subject })}>撤销权限</Button>}
-                    </li>)}
-                </ul>
-            </section>}
-            {canManage && <section className="space-y-2 border-t border-border pt-3">
-                <h3 className="font-semibold">生图授权</h3>
-                <p className="text-muted-foreground">{board.billingEnabled ? "该画板已启用无限画布专包。" : "该画板尚未启用无限画布专包。"}</p>
-                <form onSubmit={grant} className="flex flex-wrap items-end gap-2">
-                    <label className="grid min-w-20 flex-1 gap-1">用户 ID<Input type="number" min="1" step="1" required value={userId} onChange={(event) => setUserId(event.target.value)} /></label>
-                    <label className="grid min-w-28 flex-1 gap-1">专包用量上限（额度）<Input type="number" min="0" step="1" required value={limit} onChange={(event) => setLimit(event.target.value)} /></label>
-                    <label className="grid gap-1">到期时间<Input type="datetime-local" required value={expires} onChange={(event) => setExpires(event.target.value)} /></label>
-                    <Button type="submit" disabled={busy}>保存授权</Button>
-                </form>
-                <ul className="divide-y divide-border">
-                    {members.data?.grants.map((item) => <li key={item.userId} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                        <div><p>用户 {item.userId} · {item.enabled ? "已启用" : "已撤销"}</p><p className="text-muted-foreground">剩余 {quota.format(Math.max(0, item.limit - item.used - item.reserved))} / {quota.format(item.limit)} 额度，{new Date(item.expiresAt * 1000).toLocaleString("zh-CN")} 到期</p></div>
-                        <div className="flex gap-1">
-                            <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => editGrant(item)}>修改</Button>
-                            {item.enabled && <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void update("/generation-grants", "DELETE", { userId: item.userId })}>撤销授权</Button>}
-                        </div>
-                    </li>)}
-                </ul>
-            </section>}
-            {canManage && board.role === "owner" && <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-3">
-                {confirmDelete && <span className="mr-auto self-center text-destructive" role="status">删除后成员无法再访问该画板。</span>}
-                {confirmDelete && <Button variant="outline" size="sm" onClick={() => setConfirmDelete(false)}>取消删除</Button>}
-                <Button variant="destructive" size="sm" disabled={busy} onClick={() => confirmDelete ? void update("", "DELETE", {}) : setConfirmDelete(true)}>{confirmDelete ? "确认删除" : "删除共享画板"}</Button>
-            </div>}
-        </div>
-    </CanvasDialog>;
 }
 
 export function useBoardGenerationHistory(id: string) {
