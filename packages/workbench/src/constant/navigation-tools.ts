@@ -1,6 +1,10 @@
 import type { PluginNavigationEntry } from "@infinite-canvas/plugin-sdk";
 import { createContext } from "react";
 import type { LucideIcon } from "lucide-react";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
+
+// 托管站点的根路径会跳回主站聊天页，工作台首页使用独立路由。
+export const workbenchHomePath = isHostedCanvas ? "/home" : "/";
 
 type NavigationTool = {
     /**

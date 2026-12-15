@@ -9,6 +9,7 @@ export type SharedBoard = {
     role: BoardRole;
     billingEnabled: boolean;
     canConfigureBilling?: boolean;
+    canManageSharing?: boolean;
     active: boolean;
 };
 export type BoardMember = {
@@ -28,10 +29,15 @@ export type BoardMembers = { members: BoardMember[]; grants: BoardGrant[] };
 export type BoardStatus = {
     role?: BoardRole;
     canConfigureBilling?: boolean;
+    canManageSharing?: boolean;
     unavailable?: boolean;
     conflict?: { version: string };
 };
 export const boardRoleLabels: Record<BoardRole, string> = { owner: "所有者", manager: "管理员", editor: "编辑者", viewer: "查看者" };
+
+export function canManageBoard(board: BoardStatus) {
+    return board.canManageSharing === true && (board.role === "owner" || board.role === "manager");
+}
 
 export const sharedBoardRoute = (id: string) => "/canvas/" + encodeURIComponent(id) + "?shared=1";
 
@@ -74,6 +80,7 @@ export async function boardData<T>(path: string, init?: RequestInit) {
     const response = await fetchHosted(path, init);
     if (!response.ok) {
         const data = await response.json().catch(() => null);
+        if (data?.error?.code === "CANVAS_SHARING_FORBIDDEN") throw new Error("当前账号没有管理画布共享的权限。");
         const fallback = response.status === 403 ? "你没有进行此操作的权限。" : response.status === 404 ? "画板功能或画板暂时不可用。" : "暂时无法处理共享画板，请重试。";
         throw new Error(typeof data?.error?.message === "string" ? data.error.message : fallback);
     }
@@ -86,7 +93,8 @@ export async function readSharedBoards(signal: AbortSignal) {
     const response = await fetchHosted(boardsEndpoint, { signal });
     if (response.status === 404) return null;
     if (!response.ok) throw new Error("暂时无法读取共享画板。");
-    return (await response.json()).data as SharedBoard[];
+    const { data, canManageSharing } = await response.json() as { data: SharedBoard[]; canManageSharing?: boolean };
+    return { boards: data, canManageSharing: canManageSharing === true };
 }
 
 export function boardJson(method: string, value: unknown): RequestInit {

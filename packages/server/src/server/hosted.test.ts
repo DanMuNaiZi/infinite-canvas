@@ -324,6 +324,8 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
     let viewer = true;
     let targetRevision: string | undefined;
     let failActivation = true;
+    let ownerCanManage: boolean | undefined = true;
+    let sourceCalls = 0;
     const gateway = await listen(async (req, res) => {
         const userId = req.headers.authorization === "Bearer owner" ? 7 : req.headers.authorization === "Bearer reader" ? 22 : 0;
         const reply = (status: number, data: unknown) => res.writeHead(status, { "Content-Type": "application/json" })
@@ -359,18 +361,24 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
             return void res.writeHead(200, { "Content-Type": "application/json", "X-Canvas-Request-ID": requestId }).end(JSON.stringify(imageResult));
         }
         const { action } = JSON.parse(body);
-        if (action === "list") return void reply(200, board.active ? [board] : []);
-        if (action === "sources") return void reply(200, userId === 7 ? [board] : []);
+        const canManageSharing = userId === 7 ? ownerCanManage : false;
+        const replyBoard = (data: unknown) => res.writeHead(200, { "Content-Type": "application/json" })
+            .end(JSON.stringify({ success: true, data, canManageSharing }));
+        if (action === "list") return void replyBoard(board.active ? [{ ...board, role: userId === 7 ? "owner" : "viewer" }] : []);
+        if (action === "sources") {
+            sourceCalls++;
+            return void replyBoard(userId === 7 ? [board] : []);
+        }
         if (action === "grant.self") return void reply(200, { members: [], grants: userId === 22 ? [viewerGrant] : [], packageRemaining: 8000 });
-        if (action === "create") return void reply(200, board);
+        if (action === "create") return void replyBoard(board);
         if (action === "activate") {
             if (failActivation) return void reply(503, null);
             board.active = true;
             board.state = "active";
-            return void reply(200, board);
+            return void replyBoard(board);
         }
         if (action === "resolve" && (userId === 7 || viewer)) {
-            return void reply(200, { ...board, role: userId === 7 ? "owner" : "viewer" });
+            return void replyBoard({ ...board, role: userId === 7 ? "owner" : "viewer" });
         }
         return void reply(404, null);
     });
@@ -394,12 +402,24 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
         } }],
     };
     assert.equal((await call("/api/storage/projects/" + privateDocument.id, "owner", "PUT", { value: privateDocument, clientId: "test" })).status, 200);
+    ownerCanManage = undefined;
+    assert.equal((await call("/api/canvas/boards", "owner", "POST", { projectId: privateDocument.id })).status, 403);
+    assert.equal((await (await call("/api/storage/projects/" + privateDocument.id, "owner")).json()).value.id, privateDocument.id);
+    ownerCanManage = true;
     assert.equal((await call("/api/canvas/boards", "owner", "POST", { projectId: privateDocument.id })).status, 503);
     failActivation = false;
-    assert.deepEqual((await (await call("/api/canvas/boards", "owner")).json()).data, [{ ...board, active: true, state: "active" }]);
+    ownerCanManage = false;
+    assert.deepEqual(await (await call("/api/canvas/boards", "owner")).json(), { data: [], canManageSharing: false });
+    assert.equal(sourceCalls, 0);
+    assert.equal(board.active, false);
+    ownerCanManage = true;
+    assert.deepEqual(await (await call("/api/canvas/boards", "owner")).json(), {
+        data: [{ ...board, active: true, state: "active" }], canManageSharing: true,
+    });
     assert.equal((await call("/api/canvas/boards", "owner", "POST", { projectId: privateDocument.id })).status, 200);
     const first = await (await call(boardPath + "/document", "owner")).json();
     assert.equal(first.document.id, boardId);
+    assert.equal(first.canManageSharing, true);
     assert.equal((await (await call(boardPath + "/document", "reader")).json()).role, "viewer");
     const modelsPath = boardPath + "/v1/models";
     assert.deepEqual(await (await call(modelsPath, "owner")).json(), { object: "list", data: [modelFor(7)] });
@@ -420,7 +440,19 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
     assert.ok(stream);
     assert.match(new TextDecoder().decode((await stream.read()).value), /"type":"ready"/);
     assert.equal((await call(boardPath + "/document", "reader", "PUT", { ...first, clientId: "reader" })).status, 403);
-    assert.equal((await call(boardPath + "/document", "owner", "PUT", { document: { ...first.document, title: "Updated" }, version: first.version, clientId: "owner" })).status, 200);
+    const ownerStream = await (await call(boardPath + "/storage/events", "owner")).body?.getReader();
+    assert.ok(ownerStream);
+    assert.match(new TextDecoder().decode((await ownerStream.read()).value), /"type":"ready"/);
+    ownerCanManage = false;
+    assert.equal((await (await call(boardPath, "owner")).json()).data.canManageSharing, false);
+    assert.equal((await call(boardPath + "/acl", "owner")).status, 403);
+    assert.equal((await call(boardPath + "/acl", "owner", "PUT", { subjectKind: "user", subject: "22", role: "editor" })).status, 403);
+    assert.equal((await call(boardPath, "owner", "DELETE")).status, 403);
+    const save = await call(boardPath + "/document", "owner", "PUT", { document: { ...first.document, title: "Updated" }, version: first.version, clientId: "owner" });
+    assert.equal(save.status, 200);
+    assert.equal((await save.json()).canManageSharing, false);
+    assert.equal((await ownerStream.read()).done, true);
+    ownerCanManage = true;
     assert.equal((await (await call(boardPath, "reader")).json()).data.title, "Updated");
     assert.equal((await (await call("/api/canvas/boards", "owner")).json()).data[0].title, "Updated");
     const conflict = await call(boardPath + "/document", "owner", "PUT", { document: first.document, version: first.version, clientId: "owner" });

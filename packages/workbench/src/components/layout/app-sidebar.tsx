@@ -12,6 +12,7 @@ import type { CreateSession } from "@workbench/services/create/logs";
 import { cn } from "@infinite-canvas/plugin-sdk/ui/utils";
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
 import { useCreateSessionStore } from "@workbench/stores/use-create-session-store";
+import { workbenchHomePath } from "@workbench/constant/navigation-tools";
 
 const RECENT_LIMIT = 5;
 const SIDEBAR_MOTION_MS = 260;
@@ -65,7 +66,7 @@ export function AppSidebar({ items, brand, collapsed = false, onToggle }: Pick<P
         try {
             await removeSession(deleteTarget.id);
             toast.success("对话已删除", workbenchMessageOptions.success);
-            if (activeSession === deleteTarget.id) navigate("/");
+            if (activeSession === deleteTarget.id) navigate(workbenchHomePath);
             setDeleteTarget(null);
         } catch (error) {
             console.error("[sidebar] remove session", error);

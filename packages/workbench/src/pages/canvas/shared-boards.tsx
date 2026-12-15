@@ -1,4 +1,5 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useNavigate } from "react-router-dom";
 import { answerBoardQuote, getBoardPaymentQuotes, subscribeBoardPaymentQuotes, readBoardGeneration, type BoardGeneration } from "@workbench/lib/board-generation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, Share2, Users } from "lucide-react";
@@ -11,7 +12,7 @@ import { readImageBlob } from "@workbench/services/image-storage";
 import { readMediaBlob } from "@workbench/services/file-storage";
 import type { ArchiveThread } from "@infinite-canvas/shared/chat";
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
-import { boardData, boardEndpoint, boardJson, boardRoleLabels, boardsEndpoint, hostedBoardActor, readSharedBoards, sharedBoardRoute, type BoardGrant, type BoardMember, type BoardMembers, type SharedBoard } from "@workbench/lib/shared-boards";
+import { boardData, boardEndpoint, boardJson, boardRoleLabels, boardsEndpoint, canManageBoard, getBoardStatus, hostedBoardActor, readSharedBoards, sharedBoardRoute, subscribeBoardStatus, type BoardGrant, type BoardMember, type BoardMembers, type SharedBoard } from "@workbench/lib/shared-boards";
 
 const listKey = ["hosted-shared-boards"] as const;
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "操作失败，请重试。";
@@ -25,11 +26,12 @@ export function SharedBoardLibrary() {
     const [projectId, setProjectId] = useState("");
     const [publishing, setPublishing] = useState(false);
     const [error, setError] = useState("");
-    const choices = projects.filter((project) => !boards.data?.some((board) => board.sourceProjectId === project.id && board.role === "owner"));
+    const choices = projects.filter((project) => !boards.data?.boards.some((board) => board.sourceProjectId === project.id && board.role === "owner"));
+    const canManageSharing = boards.data?.canManageSharing === true;
 
     async function publish(event: FormEvent) {
         event.preventDefault();
-        if (!projectId || publishing) return;
+        if (!canManageSharing || !projectId || publishing) return;
         setPublishing(true);
         setError("");
         try {
@@ -49,10 +51,10 @@ export function SharedBoardLibrary() {
     return <section className="space-y-4 border-t border-border pt-5">
         <header className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-lg font-semibold">共享画板</h2>
-            <Button variant="outline" size="sm" disabled={!choices.length} onClick={() => { setProjectId(choices[0]?.id ?? ""); setPublishOpen(true); setError(""); }}><Share2 />共享我的画布</Button>
+            {canManageSharing && <Button variant="outline" size="sm" disabled={!choices.length} onClick={() => { setProjectId(choices[0]?.id ?? ""); setPublishOpen(true); setError(""); }}><Share2 />共享我的画布</Button>}
         </header>
-        {boards.data.length ? <ul className="divide-y divide-border border-y border-border">
-            {boards.data.map((board) => <li key={board.id} className="flex items-center gap-3 py-2">
+        {boards.data.boards.length ? <ul className="divide-y divide-border border-y border-border">
+            {boards.data.boards.map((board) => <li key={board.id} className="flex items-center gap-3 py-2">
                 <Users className="size-4 shrink-0 text-muted-foreground" aria-hidden />
                 <a className="flex min-w-0 flex-1 items-center gap-3 rounded px-1 py-2 hover:bg-muted" href={sharedBoardRoute(board.id)}>
                     <span className="flex-1 truncate">{board.title}</span>
@@ -61,7 +63,7 @@ export function SharedBoardLibrary() {
                 </a>
             </li>)}
         </ul> : <p className="text-sm text-muted-foreground">暂无共享画板。</p>}
-        <CanvasDialog open={publishOpen} onClose={() => { if (!publishing) setPublishOpen(false); }} title="共享我的画布" width={520}>
+        <CanvasDialog open={publishOpen && canManageSharing} onClose={() => { if (!publishing) setPublishOpen(false); }} title="共享我的画布" width={520}>
             <form onSubmit={(event) => void publish(event)} className="space-y-4">
                 <label className="grid gap-2 text-sm">
                     选择画布
@@ -80,10 +82,11 @@ export function SharedBoardLibrary() {
 }
 
 export function BoardManagement({ board, open, onClose }: { board: SharedBoard; open: boolean; onClose: () => void }) {
+    const navigate = useNavigate();
     const client = useQueryClient();
     const base = boardEndpoint(board.id);
     const memberKey = ["hosted-board-members", board.id] as const;
-    const canManage = board.role === "manager" || board.role === "owner";
+    const canManage = canManageBoard(board);
     const members = useQuery({ queryKey: memberKey, queryFn: ({ signal }) => boardData<BoardMembers>(base + "/acl", { signal }), enabled: open && canManage });
     const [subjectKind, setSubjectKind] = useState<BoardMember["subjectKind"]>("user");
     const [subject, setSubject] = useState("");
@@ -96,12 +99,12 @@ export function BoardManagement({ board, open, onClose }: { board: SharedBoard; 
     const [confirmDelete, setConfirmDelete] = useState(false);
 
     async function update(route: string, method: string, value: unknown) {
-        if (busy) return;
+        if (!canManage || busy) return;
         setBusy(true);
         setError("");
         try {
             await boardData(base + route, boardJson(method, value));
-            if (route === "" && method === "DELETE") { location.assign("/canvas"); return; }
+            if (route === "" && method === "DELETE") { navigate("/canvas", { replace: true }); return; }
             await client.invalidateQueries({ queryKey: memberKey });
             if (route === "" && method === "PATCH") await client.invalidateQueries({ queryKey: ["hosted-shared-board", board.id] });
         } catch (failure) {
@@ -129,6 +132,7 @@ export function BoardManagement({ board, open, onClose }: { board: SharedBoard; 
 
     return <CanvasDialog open={open} onClose={() => { if (!busy) { onClose(); setConfirmDelete(false); } }} title="共享设置" width={640}>
         <div className="space-y-5 text-sm">
+            {!canManage && <p role="status">当前账号没有管理此画板的权限。</p>}
             {!!error && <p role="alert" className="text-destructive">{error}</p>}
             {members.isError && <p role="alert" className="text-destructive">{errorMessage(members.error)}</p>}
             {canManage && members.isPending && <p role="status" className="text-muted-foreground">正在读取成员…</p>}
@@ -150,6 +154,7 @@ export function BoardManagement({ board, open, onClose }: { board: SharedBoard; 
                     <label className="grid gap-1">权限<select className="h-9 rounded-md border border-border bg-background px-2" value={role} onChange={(event) => setRole(event.target.value as BoardMember["role"])}><option value="viewer">查看者</option><option value="editor">编辑者</option>{board.role === "owner" && <option value="manager">管理员</option>}</select></label>
                     <Button disabled={busy} type="submit">保存权限</Button>
                 </form>
+                {role === "manager" && <p className="text-muted-foreground">画板管理员还需要主站的「管理画布共享」权限，才能管理成员和额度。</p>}
                 <ul className="divide-y divide-border">
                     {members.data?.members.map((member) => <li key={member.subjectKind + ":" + member.subject} className="flex items-center justify-between gap-2 py-2">
                         <span className="min-w-0 break-words">{member.subjectKind === "user" ? "用户 " : "分组 "}{member.subject} · {boardRoleLabels[member.role]}</span>
@@ -176,7 +181,7 @@ export function BoardManagement({ board, open, onClose }: { board: SharedBoard; 
                     </li>)}
                 </ul>
             </section>}
-            {board.role === "owner" && <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-3">
+            {canManage && board.role === "owner" && <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-3">
                 {confirmDelete && <span className="mr-auto self-center text-destructive" role="status">删除后成员无法再访问该画板。</span>}
                 {confirmDelete && <Button variant="outline" size="sm" onClick={() => setConfirmDelete(false)}>取消删除</Button>}
                 <Button variant="destructive" size="sm" disabled={busy} onClick={() => confirmDelete ? void update("", "DELETE", {}) : setConfirmDelete(true)}>{confirmDelete ? "确认删除" : "删除共享画板"}</Button>
@@ -186,13 +191,14 @@ export function BoardManagement({ board, open, onClose }: { board: SharedBoard; 
 }
 
 export function useBoardGenerationHistory(id: string) {
+    const actor = hostedBoardActor();
+    const status = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
     const history = useQuery({
-        queryKey: ["hosted-board-generations", id],
+        queryKey: ["hosted-board-generations", id, actor, canManageBoard(status)],
         queryFn: ({ signal }) => boardData<BoardGeneration[]>(boardEndpoint(id) + "/generations", { signal }),
         staleTime: 30_000,
         refetchInterval: (query) => query.state.data?.some((item) => item.status === "submitted") ? 5_000 : false,
     });
-    const actor = hostedBoardActor();
     const cached = useQueryClient();
     useEffect(() => {
         const ownSettled = history.data?.filter((item) => item.actorId === actor && item.status === "settled").slice(0, 10) ?? [];
@@ -221,7 +227,7 @@ export function BoardUsage({ id, canResolve, onClose }: { id: string; canResolve
     const statuses = { submitted: "生成中", settled: "已结算", released: "已释放", reconcile_required: "待对账", confirmation_required: "待确认" };
 
     async function confirmResolution() {
-        if (!pending || saving) return;
+        if (!canResolve || !pending || saving) return;
         setSaving(true);
         setResolutionError("");
         try {

@@ -19,9 +19,9 @@ const boardSchema = z.object({
     billingEnabled: z.boolean(), active: z.boolean(), state: z.enum(["pending", "active", "deleted"]).optional(),
     canConfigureBilling: z.boolean().optional(),
 });
-type Board = z.infer<typeof boardSchema>;
-const boardResponse = z.object({ data: boardSchema });
-const boardList = z.object({ data: z.array(boardSchema) });
+type Board = z.infer<typeof boardSchema> & { canManageSharing?: boolean };
+const boardResponse = z.object({ data: boardSchema, canManageSharing: z.boolean().optional() });
+const boardList = boardResponse.extend({ data: z.array(boardSchema) });
 const modelList = z.object({
     object: z.literal("list"),
     data: z.array(z.object({
@@ -100,7 +100,7 @@ function allowEdit(board: Board) {
 }
 
 function allowMembers(board: Board) {
-    return board.role === "manager" || board.role === "owner";
+    return board.canManageSharing === true && (board.role === "manager" || board.role === "owner");
 }
 
 function rewriteScopedStorage(app: Express, req: Request, res: Response, rest: string, next: (error?: unknown) => void) {
@@ -188,8 +188,8 @@ export function createHostedBoards(options: {
     async function currentBoard(auth: BoardRequest, boardId: string) {
         const response = await metadata(auth, { action: "resolve", id: boardId });
         if (!response.ok) return { response };
-        const { data: board } = decodeGateway(boardResponse, await response.json());
-        return board.id === boardId && board.active ? { board } : {};
+        const { data: board, canManageSharing } = decodeGateway(boardResponse, await response.json());
+        return board.id === boardId && board.active ? { board: { ...board, canManageSharing: canManageSharing === true } } : {};
     }
 
     async function boardWithCurrentTitle(board: Board) {
@@ -239,8 +239,9 @@ export function createHostedBoards(options: {
             await response.body?.cancel();
             return;
         }
-        const pending = decodeGateway(boardList, await response.json()).data.filter((board) =>
-            board.state === "pending" && board.ownerId === auth.userId);
+        const sources = decodeGateway(boardList, await response.json());
+        if (!sources.canManageSharing) return;
+        const pending = sources.data.filter((board) => board.state === "pending" && board.ownerId === auth.userId);
         if (!pending.length) return;
         const source = await auth.privateStorage();
         for (const board of pending) {
@@ -360,9 +361,10 @@ export function createHostedBoards(options: {
             if (method === "GET") {
                 const response = await metadata(auth, { action: "list" });
                 if (!response.ok) return sendGateway(res, response);
-                const active = decodeGateway(boardList, await response.json()).data.filter((board) => board.active);
-                await resumePublications(auth, active);
-                res.json({ data: await Promise.all(active.map(boardWithCurrentTitle)) });
+                const { data, canManageSharing } = decodeGateway(boardList, await response.json());
+                const active = data.filter((board) => board.active);
+                if (canManageSharing) await resumePublications(auth, active);
+                res.json({ data: await Promise.all(active.map(boardWithCurrentTitle)), canManageSharing: canManageSharing === true });
                 return;
             }
             if (method !== "POST") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
@@ -375,7 +377,8 @@ export function createHostedBoards(options: {
                 action: "create", sourceProjectId: input.projectId, title: input.title ?? existing.document.title,
             });
             if (!response.ok) return sendGateway(res, response);
-            const { data: board } = decodeGateway(boardResponse, await response.json());
+            const { data: board, canManageSharing } = decodeGateway(boardResponse, await response.json());
+            if (!canManageSharing) return sendError(res, 403, "BOARD_ACCESS_DENIED");
             if (board.ownerId !== auth.userId || board.sourceProjectId !== input.projectId || board.state === "deleted" ||
                 (existing.boardId && existing.boardId !== board.id)) {
                 return sendError(res, 409, "BOARD_PUBLICATION_UNAVAILABLE");
@@ -384,7 +387,7 @@ export function createHostedBoards(options: {
             try {
                 const { storage } = await lease.store;
                 await source.publishProject(input.projectId, board.id, storage, board.title);
-                if (board.active) return void res.json({ data: board });
+                if (board.active) return void res.json({ data: board, canManageSharing });
                 const activated = await activate(auth, board);
                 if (!activated.ok) return sendGateway(res, activated);
                 const parsed = decodeGateway(boardResponse, await activated.json());
@@ -411,7 +414,10 @@ export function createHostedBoards(options: {
         }
         if (!rest || rest === "/") {
             if (method === "GET") return void res.json({ data: await boardWithCurrentTitle(board) });
-            if (method === "DELETE") return sendGateway(res, await metadata(auth, { action: "delete", id: boardId }));
+            if (method === "DELETE") {
+                if (!board.canManageSharing || board.role !== "owner") return sendError(res, 403, "BOARD_ACCESS_DENIED");
+                return sendGateway(res, await metadata(auth, { action: "delete", id: boardId }));
+            }
             if (method !== "PATCH") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
             if (!allowMembers(board) || !board.canConfigureBilling) return sendError(res, 403, "BOARD_ACCESS_DENIED");
             await readBody(req, res);
@@ -448,7 +454,9 @@ export function createHostedBoards(options: {
                 if (method === "GET") {
                     const document = await storage.readBoardDocument(boardId);
                     if (!document) return sendError(res, 404, "BOARD_NOT_FOUND");
-                    return void res.json({ ...document, role: board.role, canConfigureBilling: board.canConfigureBilling });
+                    return void res.json({
+                        ...document, role: board.role, canConfigureBilling: board.canConfigureBilling, canManageSharing: board.canManageSharing,
+                    });
                 }
                 if (method !== "PUT") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
                 if (!allowEdit(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
@@ -459,7 +467,10 @@ export function createHostedBoards(options: {
                 if (!checked.board || !allowEdit(checked.board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
                 const saved = await storage.saveBoardDocument(boardId, document, version, clientId);
                 if (!saved.saved) return void res.status(409).json({ error: { code: "BOARD_VERSION_CONFLICT" }, version: saved.version });
-                return void res.json({ document: saved.document, version: saved.version, role: board.role, canConfigureBilling: board.canConfigureBilling });
+                return void res.json({
+                    document: saved.document, version: saved.version, role: checked.board.role,
+                    canConfigureBilling: checked.board.canConfigureBilling, canManageSharing: checked.board.canManageSharing,
+                });
             }
             if (rest === "/video-connection" && method === "POST") {
                 if (!allowEdit(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
@@ -474,7 +485,9 @@ export function createHostedBoards(options: {
                 auth.watch(storage, async () => {
                     const check = await currentBoard(auth, boardId);
                     await check.response?.body?.cancel();
-                    return Boolean(check.board);
+                    // Reconnecting refreshes the document permissions even when the board is idle.
+                    return check.board?.role === board.role && check.board.canManageSharing === board.canManageSharing &&
+                        check.board.canConfigureBilling === board.canConfigureBilling;
                 });
                 await closed;
                 return;

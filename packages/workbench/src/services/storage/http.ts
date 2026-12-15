@@ -11,9 +11,13 @@ import { saveArchivePreferences } from "./browser-archive";
 import { assetLibraryKey } from "@infinite-canvas/shared/sync-records";
 import { openLocalSocket } from "@workbench/lib/local-socket";
 import { fetchHosted, isHostedCanvas } from "@workbench/lib/hosted-session";
-import { boardEndpoint, boardJson, getBoardStatus, initializeBoardImageBaseline, setBoardStatus, type BoardRole } from "@workbench/lib/shared-boards";
+import { boardEndpoint, boardJson, getBoardStatus, initializeBoardImageBaseline, setBoardStatus, type BoardStatus } from "@workbench/lib/shared-boards";
 
 const boardCollections = new Set(["projects", "library", "chats", "images", "previews", "media", "imageRecords", "videoRecords", "audioRecords", "agentRecords"]);
+type BoardDocumentResponse = Pick<BoardStatus, "role" | "canConfigureBilling" | "canManageSharing"> & {
+    document: CanvasDocument;
+    version: string;
+};
 
 export function createHttpStorage(connect = openLocalSocket, boardId?: string): StorageAdapter {
     const clientId = crypto.randomUUID();
@@ -45,10 +49,10 @@ export function createHttpStorage(connect = openLocalSocket, boardId?: string): 
             return null;
         }
         if (!response.ok) throw new StorageError("STORAGE_UNAVAILABLE");
-        const result = await response.json() as { document: CanvasDocument; version: string; role: BoardRole; canConfigureBilling?: boolean };
-        setBoardStatus({ role: result.role, canConfigureBilling: result.canConfigureBilling, unavailable: false });
-        boardVersions.set(result.document, result.version);
-        return result.document;
+        const { document, version, role, canConfigureBilling, canManageSharing } = await response.json() as BoardDocumentResponse;
+        setBoardStatus({ role, canConfigureBilling, canManageSharing: canManageSharing === true, unavailable: false });
+        boardVersions.set(document, version);
+        return document;
     }
 
     async function request(path: string, init?: RequestInit) {
@@ -184,9 +188,9 @@ export function createHttpStorage(connect = openLocalSocket, boardId?: string): 
                     await readBoardDocument().catch(() => undefined);
                 }
                 if (!response.ok) throw new StorageError("STORAGE_UNAVAILABLE");
-                const saved = await response.json() as { version: string };
-                boardVersion = saved.version;
-                setBoardStatus({ conflict: undefined });
+                const { version, role, canConfigureBilling, canManageSharing } = await response.json() as BoardDocumentResponse;
+                boardVersion = version;
+                setBoardStatus({ role, canConfigureBilling, canManageSharing: canManageSharing === true, conflict: undefined });
             });
             return value;
         },

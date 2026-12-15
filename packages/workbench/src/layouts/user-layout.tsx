@@ -15,7 +15,7 @@ import { AppTopNav } from "@workbench/components/layout/app-top-nav";
 import { StorageNotice } from "@workbench/components/layout/storage-notice";
 import { UserStatusActions } from "@workbench/components/layout/user-status-actions";
 import { PluginBoundary } from "@workbench/components/plugins/plugin-contributions";
-import { NavigationCatalogContext, NavigationContext } from "@workbench/constant/navigation-tools";
+import { NavigationCatalogContext, NavigationContext, workbenchHomePath } from "@workbench/constant/navigation-tools";
 import { getPluginContributions } from "@workbench/lib/plugins/runtime";
 import { createLayoutViewScope, getSelectedLayout } from "@workbench/lib/plugins/layout";
 import { resolveNavigation } from "@workbench/lib/plugins/navigation";
@@ -26,7 +26,7 @@ import { isHostedCanvas } from "@workbench/lib/hosted-session";
 import { getBoardStatus, hostedBoardScope, subscribeBoardStatus } from "@workbench/lib/shared-boards";
 import { BoardPaymentDialog } from "@workbench/pages/canvas/shared-boards";
 
-const brand = <Link to="/" className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-base font-medium tracking-tight">
+const brand = <Link to={workbenchHomePath} className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-base font-medium tracking-tight">
     <span className="size-5 bg-current" style={{ mask: "url(/logo.svg) center / contain no-repeat" }} />无限画布
 </Link>;
 
@@ -62,7 +62,7 @@ export default function UserLayout({ children }: { children: ReactNode }) {
     const scoped = hostedBoardScope();
     useEffect(() => {
         if (!scoped || canvas?.params.id === scoped) return;
-        location.replace(pathname);
+        location.replace(pathname === "/" ? workbenchHomePath : pathname);
     }, [canvas?.params.id, pathname, scoped]);
     const extension = useMatch("/extensions/:pageId");
     usePluginStore((state) => state.revision);
@@ -107,6 +107,8 @@ export default function UserLayout({ children }: { children: ReactNode }) {
         return element;
     });
     const mount = useCallback((slot: HTMLDivElement | null) => { if (slot) slot.appendChild(pageRoot); }, [pageRoot]);
+    // 离开共享画板时先重建个人工作区，避免用共享画板的存储加载个人页面。
+    if (scoped && canvas?.params.id !== scoped) return null;
     const page = <div ref={mount} className="h-full min-h-0 min-w-0 flex-1 overflow-hidden" />;
     const standard = <div className="flex h-full min-h-0 min-w-0">
         {sidebar && isDesktop ? <AppSidebar items={items} brand={brand} collapsed={sidebarCollapsed} onToggle={toggleSidebar} /> : null}

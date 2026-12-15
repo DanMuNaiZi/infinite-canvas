@@ -8,7 +8,7 @@ import { AppProviders } from "@infinite-canvas/workbench/components/layout/app-p
 import { initAnalytics } from "@/lib/analytics";
 import { router } from "./router";
 
-import { NavigationContext } from "@infinite-canvas/workbench/constant/navigation-tools";
+import { NavigationContext, workbenchHomePath } from "@infinite-canvas/workbench/constant/navigation-tools";
 import { navigationTools } from "./navigation";
 import { isHostedCanvas } from "@infinite-canvas/workbench/lib/hosted-session";
 import { sharedBoardIdFor } from "@infinite-canvas/workbench/lib/shared-boards";
@@ -36,7 +36,7 @@ export function mountApp(resumeKey?: string) {
         const id = /^\/canvas\/([\w-]{1,128})\/?$/.exec(path)?.[1];
         try {
             if (id) sessionStorage.setItem(resumeKey, id + (sharedBoardIdFor(new URL(path + router.state.location.search, location.origin)) ? "?shared=1" : ""));
-            else if (path === "/canvas" || path === "/canvas/") sessionStorage.removeItem(resumeKey);
+            else if (path === workbenchHomePath || path === "/canvas" || path === "/canvas/") sessionStorage.removeItem(resumeKey);
         } catch { /* Storage is optional. */ }
     };
     rememberProject();

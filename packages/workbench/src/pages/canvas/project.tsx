@@ -3,7 +3,7 @@ import { PluginPanels } from "@workbench/components/plugins/plugin-contributions
 import { getPluginErrorMessage, PluginError } from "@infinite-canvas/shared/plugins";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import type { DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { Group, LoaderCircle, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 
@@ -80,7 +80,7 @@ import { ConnectionCreateMenu, NodeCreateMenu, type PendingConnectionCreate } fr
 import { CanvasNodeType, type CanvasDocument, type CanvasNodeData, type CanvasNodeMetadata, type Position } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { type ConnectionHandle, type ContextMenuState, type SelectionBox, type ViewportTransform } from "@workbench/types/canvas";
 import { pasteSystemClipboard } from "./clipboard";
-import { boardData, boardEndpoint, boardRoleLabels, getBoardStatus, hostedBoardScope, subscribeBoardStatus, type SharedBoard } from "@workbench/lib/shared-boards";
+import { boardData, boardEndpoint, boardRoleLabels, canManageBoard, getBoardStatus, hostedBoardScope, subscribeBoardStatus, type SharedBoard } from "@workbench/lib/shared-boards";
 import { BoardContents, BoardManagement, BoardUsage, useBoardGenerationHistory } from "./shared-boards";
 import { exportCanvasProjects } from "@workbench/lib/canvas/canvas-export";
 import { useQuery } from "@tanstack/react-query";
@@ -133,7 +133,7 @@ export default function CanvasPage() {
     if (shared && (board.unavailable || (hydrated && !exists))) return (
         <main className="flex h-full flex-col items-center justify-center gap-4 bg-background text-foreground">
             <p role="status">该画板不存在，或你的访问权限已撤销。</p>
-            <Button asChild variant="outline" size="sm"><a href="/canvas">返回画布列表</a></Button>
+            <Button asChild variant="outline" size="sm"><Link to="/canvas">返回画布列表</Link></Button>
         </main>
     );
     if (deletionStatus) return (
@@ -1306,8 +1306,9 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 function SharedBoardActions({ project, role }: { project: CanvasProject; role?: SharedBoard["role"] }) {
     const [view, setView] = useState<"management" | "usage" | "contents" | "conflict" | null>(null);
     useBoardGenerationHistory(project.id);
-    const { conflict, canConfigureBilling } = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
-    const canManage = role === "owner" || role === "manager";
+    const status = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
+    const { conflict, canConfigureBilling } = status;
+    const canManage = canManageBoard(status);
     const [conflictDismissed, setConflictDismissed] = useState<string>();
     const [reloading, setReloading] = useState(false);
     const [error, setError] = useState("");
@@ -1324,11 +1325,11 @@ function SharedBoardActions({ project, role }: { project: CanvasProject; role?: 
     const board = useQuery({
         queryKey: ["hosted-shared-board", project.id],
         queryFn: ({ signal }) => boardData<SharedBoard>(boardEndpoint(project.id), { signal }),
-        enabled: view === "management",
+        enabled: canManage && view === "management",
     });
     return <>
         <div className="absolute left-4 top-16 z-[60] flex max-w-[calc(100%-32px)] flex-wrap items-center gap-2 rounded bg-background px-2 py-1 text-foreground shadow-sm">
-            <Button asChild size="sm" variant="ghost"><a href="/canvas">返回画布</a></Button>
+            <Button asChild size="sm" variant="ghost"><Link to="/canvas">返回画布</Link></Button>
             {role === "viewer" && <span className="max-w-60 truncate text-sm">{project.title}</span>}
             {conflict && <Button size="sm" variant="outline" onClick={() => { setView("conflict"); setError(""); }}>处理保存冲突</Button>}
             {role && <span className="text-xs text-muted-foreground">{boardRoleLabels[role]}</span>}
@@ -1336,8 +1337,8 @@ function SharedBoardActions({ project, role }: { project: CanvasProject; role?: 
             <Button size="sm" variant="ghost" onClick={() => setView("usage")}>生图额度与历史</Button>
             {canManage && <Button size="sm" variant="ghost" onClick={() => setView("management")}>共享设置</Button>}
         </div>
-        {view === "management" && (board.data
-            ? <BoardManagement board={{ ...board.data, role: role ?? board.data.role }} open onClose={() => setView(null)} />
+        {canManage && view === "management" && (board.data
+            ? <BoardManagement board={board.data} open onClose={() => setView(null)} />
             : <CanvasDialog title="共享设置" open onClose={() => setView(null)}><p role="status">{board.isError ? "无法读取共享设置。" : "正在读取共享设置…"}</p></CanvasDialog>)}
         {view === "usage" && <BoardUsage id={project.id} canResolve={canManage && canConfigureBilling === true} onClose={() => setView(null)} />}
         {view === "contents" && <BoardContents id={project.id} onClose={() => setView(null)} /> }
