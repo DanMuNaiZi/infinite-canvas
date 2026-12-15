@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
+import { Input } from "@infinite-canvas/plugin-sdk/ui/input";
 import { Download, FileUp, LoaderCircle, Plus } from "lucide-react";
 import { toast } from "sonner";
 
 import { ArchivePublishError, importProjectArchive } from "@workbench/lib/canvas/work-archive";
 import { CanvasDeleteProjectsDialog } from "@workbench/components/canvas/canvas-delete-projects-dialog";
-import { CanvasProjectCard } from "@workbench/components/canvas/canvas-project-card";
+import { CanvasProjectCard, SharedCanvasProjectCard } from "@workbench/components/canvas/canvas-project-card";
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
 import { useCanvasUiStore } from "@workbench/stores/canvas/use-canvas-ui-store";
 import { useProjectExport } from "@workbench/hooks/use-project-export";
@@ -14,6 +16,7 @@ import { useCanvasProjectActions } from "@workbench/hooks/use-canvas-project-act
 import type { ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { isHostedCanvas } from "@workbench/lib/hosted-session";
+import { sharedBoardListQuery } from "@workbench/lib/shared-boards";
 import { SharedBoardLibrary } from "./shared-boards";
 import "./canvas-library.css";
 
@@ -26,10 +29,19 @@ export default function CanvasPage() {
     const inputRef = useRef<HTMLInputElement>(null);
     const autoOpenRef = useRef<ScopeBinding | null>(null);
     const [failedAutoScope, setFailedAutoScope] = useState<ScopeBinding | null>(null);
+    const [titleFilter, setTitleFilter] = useState("");
     const hydrated = useCanvasStore((state) => state.hydrated);
     const projects = useCanvasStore((state) => state.projects);
     const selectedIds = useCanvasUiStore((state) => state.selectedProjectIds);
     const setDeleteIds = useCanvasUiStore((state) => state.setDeleteProjectIds);
+    const sharedBoards = useQuery(sharedBoardListQuery);
+    const ownedBoards = sharedBoards.data?.boards.filter((board) => board.role === "owner") ?? [];
+    const publishedIds = new Set(ownedBoards.flatMap((board) => [board.id, board.sourceProjectId]));
+    const privateProjects = projects.filter((project) => !publishedIds.has(project.id));
+    const selectedProjects = privateProjects.filter((project) => selectedIds.includes(project.id));
+    const titleQuery = titleFilter.trim().toLowerCase();
+    const matchingProjects = privateProjects.filter((project) => project.title.toLowerCase().includes(titleQuery));
+    const matchingBoards = ownedBoards.filter((board) => board.title.toLowerCase().includes(titleQuery));
 
     const mode = searchParams.get("mode");
     const agentMode = mode === "new" || mode === "recent" || mode === "choose";
@@ -77,19 +89,19 @@ export default function CanvasPage() {
                         <h1 className="mt-3 text-3xl font-semibold">无限画布</h1>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                        {selectedIds.length ? (
+                        {selectedProjects.length ? (
                             <>
-                                <Button variant="outline" disabled={!hydrated} onClick={() => void exportProjects(projects.filter((project) => selectedIds.includes(project.id)), `无限画布-${selectedIds.length}`)}>
+                                <Button variant="outline" disabled={!hydrated} onClick={() => void exportProjects(selectedProjects, `无限画布-${selectedProjects.length}`)}>
                                     <Download className="size-4" />导出选中
                                 </Button>
-                                <Button variant="outline" disabled={!hydrated} onClick={() => setDeleteIds(selectedIds)}>
+                                <Button variant="outline" disabled={!hydrated} onClick={() => setDeleteIds(selectedProjects.map((project) => project.id))}>
                                     删除选中
                                 </Button>
                             </>
                         ) : null}
-                        {projects.length ? (
-                            <Button variant="outline" disabled={!hydrated} onClick={() => setDeleteIds(projects.map((project) => project.id))}>
-                                删除全部
+                        {privateProjects.length > 0 && !titleQuery ? (
+                            <Button variant="outline" disabled={!hydrated} onClick={() => setDeleteIds(privateProjects.map((project) => project.id))}>
+                                {ownedBoards.length ? "删除全部私有画布" : "删除全部"}
                             </Button>
                         ) : null}
                         <Button variant="outline" disabled={!hydrated} onClick={() => inputRef.current?.click()}>
@@ -101,23 +113,32 @@ export default function CanvasPage() {
                     </div>
                 </header>
 
-                {!hydrated ? (
-                    <section className="flex min-h-[360px] items-center justify-center border-y border-stone-200 text-sm text-stone-500 dark:border-stone-800">正在加载画布...</section>
-                ) : projects.length ? (
-                    <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
-                        {projects.map((project) => (
-                            <CanvasProjectCard key={project.id} project={project} />
-                        ))}
-                    </div>
-                ) : (
-                    <section className="flex min-h-[360px] flex-col items-center justify-center border-y border-stone-200 text-center dark:border-stone-800">
-                        <h2 className="text-xl font-medium">还没有画布</h2>
-                        <p className="mt-3 text-sm text-stone-500">新建一个画布后，就可以独立保存节点、连线和画布外观。</p>
-                        <Button disabled={creating} aria-busy={creating} className="mt-6" onClick={createAndEnter}>
-                            {creating ? <LoaderCircle className="size-4 animate-spin" /> : <Plus className="size-4" />}新建画布
-                        </Button>
-                    </section>
-                )}
+                <section className="space-y-4" aria-label="我的画布">
+                    {isHostedCanvas && <div className="flex flex-wrap items-center justify-between gap-3">
+                        <h2 className="text-lg font-semibold">我的画布</h2>
+                        {(privateProjects.length > 0 || ownedBoards.length > 0 || titleFilter) && (
+                            <Input type="search" className="w-full sm:w-60" aria-label="按名称查找画布" placeholder="按名称查找画布" value={titleFilter} onChange={(event) => setTitleFilter(event.target.value)} />
+                        )}
+                    </div>}
+                    {!hydrated || (sharedBoards.isLoading && !privateProjects.length) ? (
+                        <div className="flex min-h-[360px] items-center justify-center border-y border-border text-sm text-muted-foreground">正在加载画布...</div>
+                    ) : matchingProjects.length || matchingBoards.length ? (
+                        <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
+                            {matchingProjects.map((project) => <CanvasProjectCard key={project.id} project={project} />)}
+                            {matchingBoards.map((board) => <SharedCanvasProjectCard key={board.id} board={board} />)}
+                        </div>
+                    ) : titleQuery && (privateProjects.length || ownedBoards.length) ? (
+                        <p role="status" className="border-y border-border py-12 text-center text-sm text-muted-foreground">没有符合搜索条件的画布</p>
+                    ) : !sharedBoards.isError ? (
+                        <div className="flex min-h-[360px] flex-col items-center justify-center border-y border-border text-center">
+                            <h2 className="text-xl font-medium">还没有画布</h2>
+                            <p className="mt-3 text-sm text-muted-foreground">新建一个画布后，就可以独立保存节点、连线和画布外观。</p>
+                            <Button disabled={creating} aria-busy={creating} className="mt-6" onClick={createAndEnter}>
+                                {creating ? <LoaderCircle className="size-4 animate-spin" /> : <Plus className="size-4" />}新建画布
+                            </Button>
+                        </div>
+                    ) : null}
+                </section>
                 {isHostedCanvas && <SharedBoardLibrary />}
             </div>
 

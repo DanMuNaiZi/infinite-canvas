@@ -75,6 +75,11 @@ export function subscribeBoardStatus(notify: () => void) {
 
 export const boardsEndpoint = "/api/canvas/boards";
 export const boardEndpoint = (id: string) => boardsEndpoint + "/" + encodeURIComponent(id);
+export const sharedBoardListQuery = {
+    queryKey: ["hosted-shared-boards"] as const,
+    queryFn: ({ signal }: { signal: AbortSignal }) => readSharedBoards(signal),
+    enabled: isHostedCanvas,
+};
 
 export async function boardData<T>(path: string, init?: RequestInit) {
     const response = await fetchHosted(path, init);

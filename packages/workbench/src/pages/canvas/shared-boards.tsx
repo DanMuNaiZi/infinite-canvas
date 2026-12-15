@@ -12,15 +12,14 @@ import { readImageBlob } from "@workbench/services/image-storage";
 import { readMediaBlob } from "@workbench/services/file-storage";
 import type { ArchiveThread } from "@infinite-canvas/shared/chat";
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
-import { boardData, boardEndpoint, boardJson, boardRoleLabels, boardsEndpoint, canManageBoard, getBoardStatus, hostedBoardActor, readSharedBoards, sharedBoardRoute, subscribeBoardStatus, type BoardGrant, type BoardMember, type BoardMembers, type SharedBoard } from "@workbench/lib/shared-boards";
+import { boardData, boardEndpoint, boardJson, boardRoleLabels, boardsEndpoint, canManageBoard, getBoardStatus, hostedBoardActor, sharedBoardListQuery, sharedBoardRoute, subscribeBoardStatus, type BoardGrant, type BoardMember, type BoardMembers, type SharedBoard } from "@workbench/lib/shared-boards";
 
-const listKey = ["hosted-shared-boards"] as const;
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "操作失败，请重试。";
 const quota = new Intl.NumberFormat("zh-CN");
 
 export function SharedBoardLibrary() {
     const client = useQueryClient();
-    const boards = useQuery({ queryKey: listKey, queryFn: ({ signal }) => readSharedBoards(signal) });
+    const boards = useQuery(sharedBoardListQuery);
     const projects = useCanvasStore((state) => state.projects);
     const [publishOpen, setPublishOpen] = useState(false);
     const [projectId, setProjectId] = useState("");
@@ -37,7 +36,7 @@ export function SharedBoardLibrary() {
         try {
             await useCanvasStore.getState().flush(projectId);
             const board = await boardData<SharedBoard>(boardsEndpoint, boardJson("POST", { projectId }));
-            void client.invalidateQueries({ queryKey: listKey });
+            void client.invalidateQueries({ queryKey: sharedBoardListQuery.queryKey });
             location.assign(sharedBoardRoute(board.id));
         } catch (failure) {
             setError(errorMessage(failure));
