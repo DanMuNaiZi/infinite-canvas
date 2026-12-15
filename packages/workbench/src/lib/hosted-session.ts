@@ -2,6 +2,10 @@ export const dashboardOrigin = import.meta.env?.VITE_CANVAS_DASHBOARD_ORIGIN?.tr
 export const isHostedCanvas = Boolean(dashboardOrigin);
 export const hostedModelKey = "newapi-workspace";
 
+export function isHostedGrokVideo(scriptId: string) {
+    return isHostedCanvas && (scriptId === "grok-video-generations" || scriptId === "grok2api-video");
+}
+
 type Grant = { token: string; userId: string | number; expiresAt: number };
 const dataRoute = /^\/api\/(?:canvas\/boards(?:\/|$)|hosted\/me$|(?:storage|assets|storage-inspection)(?:\/|$)|workspace-config$|channels$|archive\/install$)/;
 const modelRoute = /^\/v1(?:beta)?\//;

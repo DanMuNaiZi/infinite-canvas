@@ -8,7 +8,7 @@ import { observeModels } from "./observe";
 import { ModelExecutionError, modelErrorMessages, type ModelMediaInput } from "@infinite-canvas/shared/model-http";
 import { blobToDataUrl, imageToDataUrl, readImageBlob } from "@workbench/services/image-storage";
 import { readMediaBlob } from "@workbench/services/file-storage";
-import { fetchHostedModel, isHostedCanvas } from "@workbench/lib/hosted-session";
+import { fetchHostedModel, isHostedCanvas, isHostedGrokVideo } from "@workbench/lib/hosted-session";
 
 type ModelReference = { kind: "image"; media: ModelMediaInput; grokVideo?: boolean } | { kind: "media"; media: ModelMediaInput; temporaryUrls: Map<string, Blob> };
 
@@ -72,10 +72,6 @@ async function readReferences(references: ModelReference[], signal?: AbortSignal
 
 function browserRun(call: ModelCall, options?: ModelRequestOptions) {
     return { call, config: call, scripts: useCallScriptStore.getState(), signal: options?.signal, onUpstream: options?.onUpstream };
-}
-
-function isHostedGrokVideo(scriptId: string) {
-    return isHostedCanvas && (scriptId === "grok-video-generations" || scriptId === "grok2api-video");
 }
 
 export function createBrowserModels(): ModelAdapter {

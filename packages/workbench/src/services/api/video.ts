@@ -3,7 +3,7 @@ import { modelAssetUrl, type ModelAsset, ModelExecutionError } from "@infinite-c
 import { modelConnectionFingerprint } from "@infinite-canvas/shared/channels";
 
 import { clampVideoSeconds, computeVideoSize, inferVideoRatio } from "@workbench/lib/media-size";
-import { isHostedCanvas } from "@workbench/lib/hosted-session";
+import { isHostedCanvas, isHostedGrokVideo } from "@workbench/lib/hosted-session";
 import { readMediaBlob, uploadMediaFile, type UploadedFile } from "@workbench/services/file-storage";
 import { boolConfig, channelWrites, encodeGroupModel, findGroupModel, resolveModelRequestConfig, type AiConfig } from "@workbench/stores/use-config-store";
 import { callScriptsReady } from "@workbench/stores/use-call-script-store";
@@ -26,14 +26,16 @@ export function videoChannelFingerprint(config: AiConfig, model: string, token: 
 }
 
 export async function waitForVideoGenerationTask(config: AiConfig | (() => Promise<AiConfig>), task: VideoGenerationTask, options?: ModelRequestOptions): Promise<VideoGenerationResult> {
-    const intervalMs = 2500;
+    const defaultIntervalMs = 2500;
     const attempts = 120;
-    let remainingWaitMs = (attempts - 1) * intervalMs;
+    // New API 每 15 秒更新一次异步任务。首次和恢复时立即查询，后续按更新周期读取。
+    const intervalMs = isHostedGrokVideo(task.scriptId) ? 15_000 : defaultIntervalMs;
+    let remainingWaitMs = (attempts - 1) * defaultIntervalMs;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
         if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
         const current = typeof config === "function" ? await config() : config;
         options?.signal?.throwIfAborted();
-        let waitMs = intervalMs;
+        let waitMs = Math.min(intervalMs, remainingWaitMs);
         try {
             const state = await pollVideoGenerationTask(current, task, options);
             if (state.status === "completed") return state.result;
@@ -43,10 +45,10 @@ export async function waitForVideoGenerationTask(config: AiConfig | (() => Promi
             if (!isHostedCanvas || !(error instanceof ModelExecutionError) || error.code !== "MODEL_LIMITED" || !error.retryAfterMs) {
                 throw error;
             }
-            waitMs = Math.max(intervalMs, error.retryAfterMs);
+            waitMs = Math.max(waitMs, error.retryAfterMs);
             if (waitMs > remainingWaitMs) throw error;
         }
-        if (waitMs > remainingWaitMs) break;
+        if (waitMs === 0) break;
         remainingWaitMs -= waitMs;
         await delay(waitMs, options?.signal);
     }
