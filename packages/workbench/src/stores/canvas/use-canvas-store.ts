@@ -30,6 +30,7 @@ export type CanvasStore = {
     reloads: Record<string, number>;
     load: () => Promise<void>;
     flush: (id?: string) => Promise<void>;
+    deferProjectRefresh: (id: string) => () => void;
     subscribeSaves: (listener: (receipt: CanvasSaveReceipt) => void) => () => void;
     reloadProject: (id: string) => Promise<void>;
     createProject: (title?: string) => string;
@@ -77,12 +78,13 @@ export function createCanvasStore(projects: StorageAdapter["projects"] & { accep
     const latest = new Map<string, number>();
     const discarding = new Map<string, Promise<void>>();
     const externalChanges = new Set<string>();
+    const deferredRefreshes = new Map<string, number>();
     const revisions = new Map<string, number>();
     const commits = new Map<string, CanvasSaveCommit>();
     const listeners = new Set<(receipt: CanvasSaveReceipt) => void>();
     const saved = new Map<string, string>();
     function pendingLocal(id: string) {
-        return dirty.has(id) || pending.has(id) || dirtyPreferences.has(id) || pendingPreferences.has(id) || deletionTargets.has(id) || pendingDeletions.has(id) || discarding.has(id) || !!store.getState().projectDeletions[id];
+        return deferredRefreshes.has(id) || dirty.has(id) || pending.has(id) || dirtyPreferences.has(id) || pendingPreferences.has(id) || deletionTargets.has(id) || pendingDeletions.has(id) || discarding.has(id) || !!store.getState().projectDeletions[id];
     }
     function stale(id: string, read: number) {
         return fullRead > read || (latest.get(id) ?? 0) > read;
@@ -288,7 +290,11 @@ export function createCanvasStore(projects: StorageAdapter["projects"] & { accep
                 await Promise.allSettled([pending.get(id)?.promise, pendingPreferences.get(id)?.promise]);
             }
         }
-        const superseded = () => discard ? latest.get(id) !== read : stale(id, read) || pendingLocal(id);
+        const superseded = () => {
+            if (discard) return latest.get(id) !== read;
+            if (deferredRefreshes.has(id)) externalChanges.add(id);
+            return stale(id, read) || pendingLocal(id);
+        };
         let document: CanvasDocument | null;
         let restored: CanvasProject | null;
         let marker: CanvasDeletedProject | undefined;
@@ -373,6 +379,18 @@ export function createCanvasStore(projects: StorageAdapter["projects"] & { accep
             return loading;
         },
         flush: flushAccepted,
+        deferProjectRefresh(id) {
+            // Applying an archived image remounts the canvas and would abort the rest of a local batch.
+            deferredRefreshes.set(id, (deferredRefreshes.get(id) ?? 0) + 1);
+            return () => {
+                const remaining = deferredRefreshes.get(id)! - 1;
+                if (remaining) deferredRefreshes.set(id, remaining);
+                else {
+                    deferredRefreshes.delete(id);
+                    if (externalChanges.has(id)) void refreshExternal(id);
+                }
+            };
+        },
         subscribeSaves(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
         reloadProject(id) {
             const read = refreshDocument(id, true);

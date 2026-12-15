@@ -26,6 +26,7 @@ import { createVideoGenerationTask, isVideoTaskFailed, resolveGeneratedVideo, vi
 import type { UploadedFile } from "@workbench/services/file-storage";
 import { useConfigStore, useEffectiveConfig, type AiConfig } from "@workbench/stores/use-config-store";
 import { useAssetStore } from "@workbench/stores/use-asset-store";
+import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
 import { getBoardStatus, hostedBoardActor, hostedBoardScope } from "@workbench/lib/shared-boards";
 import { getDataUrlByteSize } from "@workbench/lib/image-utils";
 import { fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
@@ -437,6 +438,8 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 }
                 controller.signal.throwIfAborted();
             };
+            const resumeRefresh = mode === "image" && hostedBoardScope() === projectId
+                ? useCanvasStore.getState().deferProjectRefresh(projectId) : undefined;
             let resultAccepted = false;
             try {
                 if (!effectivePrompt && (mode === "audio" || mode === "text" && !generationContext.referenceImages.length)) throw new PluginError("PLUGIN_OPERATION_FAILED");
@@ -641,11 +644,12 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 setGenerationNodes((prev) => prev.map((node) => node.id === rootId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails } } : node));
                 throw error;
             } finally {
+                resumeRefresh?.();
                 if (rootId !== nodeId) finishGenerationRequest(rootId, controller);
                 if (finishGenerationRequest(nodeId, controller)) setRunningNodeId((current) => current === nodeId ? null : current);
             }
         },
-        [applyImageResult, capturePanel, completeAudioNodeTask, completeVideoNodeTask, effectiveConfig, finishGenerationRequest, isAiConfigReady, openConfigDialog, startGenerationRequest],
+        [applyImageResult, capturePanel, completeAudioNodeTask, completeVideoNodeTask, effectiveConfig, finishGenerationRequest, isAiConfigReady, openConfigDialog, projectId, startGenerationRequest],
     );
 
     const handleRetryNode = useCallback(
@@ -711,6 +715,8 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 generationRequestsRef.current.get(node.id)!.mediaTarget = { revision: session.getSnapshot().revision, type: node.type, originType: node.type, slotId: isImageRetry ? retrySlotId : imageId };
             }
 
+            const resumeRefresh = isImageRetry && hostedBoardScope() === projectId
+                ? useCanvasStore.getState().deferProjectRefresh(projectId) : undefined;
             let resultAccepted = false;
             try {
                 commitCanvas([{ type: "update_node", id: node.id, metadata: { status: NODE_STATUS_LOADING, errorDetails: undefined, webVideoSubmissionId,
@@ -826,10 +832,11 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 );
                 throw error;
             } finally {
+                resumeRefresh?.();
                 if (finishGenerationRequest(node.id, controller)) setRunningNodeId((current) => current === node.id ? null : current);
             }
         },
-        [applyImageResult, completeAudioNodeTask, completeVideoNodeTask, effectiveConfig, finishGenerationRequest, handleGenerateNode, isAiConfigReady, openConfigDialog, pollVideoNodeTask, startGenerationRequest],
+        [applyImageResult, completeAudioNodeTask, completeVideoNodeTask, effectiveConfig, finishGenerationRequest, handleGenerateNode, isAiConfigReady, openConfigDialog, pollVideoNodeTask, projectId, startGenerationRequest],
     );
 
 

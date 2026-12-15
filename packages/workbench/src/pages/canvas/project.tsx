@@ -1310,6 +1310,11 @@ function SharedBoardActions({ project, role }: { project: CanvasProject; role?: 
     const status = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
     const { conflict, canConfigureBilling } = status;
     const canManage = canManageBoard(status);
+    useLayoutEffect(() => {
+        if (view === "usage" || (canManage && view === "management")) {
+            return useCanvasStore.getState().deferProjectRefresh(project.id);
+        }
+    }, [canManage, project.id, view]);
     const [conflictDismissed, setConflictDismissed] = useState<string>();
     const [reloading, setReloading] = useState(false);
     const [error, setError] = useState("");
