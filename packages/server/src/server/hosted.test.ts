@@ -326,6 +326,12 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
     let failActivation = true;
     let ownerCanManage: boolean | undefined = true;
     let sourceCalls = 0;
+    let ownerCanResolve = true;
+    let imagePostCount = 0;
+    let ownGrantChecks = 0;
+    let ownerImageGrants: { userId: number; expiresAt: number; enabled: boolean }[] = [];
+    let imageError: { hasRequestId?: boolean; loseAccess?: boolean } | undefined;
+    const missingBoard = { success: false, code: "CANVAS_NOT_FOUND", error: { code: "CANVAS_NOT_FOUND", message: "CANVAS_NOT_FOUND" } };
     const gateway = await listen(async (req, res) => {
         const userId = req.headers.authorization === "Bearer owner" ? 7 : req.headers.authorization === "Bearer reader" ? 22 : 0;
         const reply = (status: number, data: unknown) => res.writeHead(status, { "Content-Type": "application/json" })
@@ -354,10 +360,16 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
         let body = "";
         for await (const chunk of req) body += chunk;
         if (req.url === internalPath + "/images/generations" && userId === 7) {
+            imagePostCount++;
             assert.equal(req.headers["idempotency-key"], requestId);
             targetRevision = String(req.headers["x-canvas-target-revision"]);
             assert.match(targetRevision, /^[a-f0-9]{64}$/);
             assert.equal(JSON.parse(body).prompt, "fixture");
+            if (imageError) {
+                if (imageError.loseAccess) ownerCanResolve = false;
+                if (imageError.hasRequestId) res.setHeader("X-Canvas-Request-ID", requestId);
+                return void res.writeHead(404, { "Content-Type": "application/json" }).end(JSON.stringify(missingBoard));
+            }
             return void res.writeHead(200, { "Content-Type": "application/json", "X-Canvas-Request-ID": requestId }).end(JSON.stringify(imageResult));
         }
         const { action } = JSON.parse(body);
@@ -369,7 +381,10 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
             sourceCalls++;
             return void replyBoard(userId === 7 ? [board] : []);
         }
-        if (action === "grant.self") return void reply(200, { members: [], grants: userId === 22 ? [viewerGrant] : [], packageRemaining: 8000 });
+        if (action === "grant.self") {
+            ownGrantChecks++;
+            return void reply(200, { members: [], grants: userId === 22 ? [viewerGrant] : ownerImageGrants, packageRemaining: 8000 });
+        }
         if (action === "create") return void replyBoard(board);
         if (action === "activate") {
             if (failActivation) return void reply(503, null);
@@ -377,7 +392,7 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
             board.state = "active";
             return void replyBoard(board);
         }
-        if (action === "resolve" && (userId === 7 || viewer)) {
+        if (action === "resolve" && (userId === 7 ? ownerCanResolve : viewer)) {
             return void replyBoard({ ...board, role: userId === 7 ? "owner" : "viewer" });
         }
         return void reply(404, null);
@@ -468,6 +483,45 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
         body: JSON.stringify({ prompt: "fixture" }),
     });
     assert.equal((await generate("reader")).status, 403);
+    const existingGrantChecks = ownGrantChecks;
+    const now = Math.floor(Date.now() / 1000);
+    imageError = {};
+    for (const grants of [
+        [],
+        [{ userId: 7, expiresAt: now + 3600, enabled: false }],
+        [{ userId: 7, expiresAt: now - 60, enabled: true }],
+    ]) {
+        ownerImageGrants = grants;
+        const rejected = await generate("owner");
+        assert.equal(rejected.status, 403);
+        const { error } = await rejected.json();
+        assert.equal(error.code, "BOARD_IMAGE_GRANT_REQUIRED");
+        assert.match(error.message, /用户 7.*共享设置 → 生图授权.*上限设为 0/);
+    }
+    assert.equal(imagePostCount, 3);
+    assert.equal(ownGrantChecks, existingGrantChecks + 3);
+
+    ownerImageGrants = [{ userId: 7, expiresAt: now + 3600, enabled: true }];
+    const unexpectedNotFound = await generate("owner");
+    assert.equal(unexpectedNotFound.status, 404);
+    assert.deepEqual(await unexpectedNotFound.json(), missingBoard);
+
+    ownerImageGrants = [];
+    imageError = { hasRequestId: true };
+    const upstreamNotFound = await generate("owner");
+    assert.equal(upstreamNotFound.status, 404);
+    assert.equal(upstreamNotFound.headers.get("X-Canvas-Request-ID"), requestId);
+    assert.deepEqual(await upstreamNotFound.json(), missingBoard);
+
+    imageError = { loseAccess: true };
+    const accessLost = await generate("owner");
+    assert.equal(accessLost.status, 404);
+    assert.deepEqual(await accessLost.json(), missingBoard);
+    assert.equal(ownGrantChecks, existingGrantChecks + 4);
+    assert.equal(imagePostCount, 6);
+    ownerCanResolve = true;
+    imageError = undefined;
+
     const firstImageResponse = await generate("owner");
     assert.equal(firstImageResponse.status, 200);
     const beforeImage = firstImageResponse.headers.get("X-Canvas-Document-Before");

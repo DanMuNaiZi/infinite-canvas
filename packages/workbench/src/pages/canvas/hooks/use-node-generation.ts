@@ -457,8 +457,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     generationRequestsRef.current.get(rootId)!.mediaTarget = { revision: session.getSnapshot().revision, type: CanvasNodeType.Image, originType: sourceNode.type };
                     setDialogNodeId(nodeId);
 
-                    let hasFailure = false;
-                    let firstError = "";
+                    let firstFailure: unknown;
                     const completed = await Promise.allSettled(
                         imageIds.map(async (imageId) => {
                             const slot = new AbortController();
@@ -508,8 +507,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                                 if (accepted) throw error;
                                 if (signal.aborted || isGenerationCanceled(error)) return false;
                                 const errorDetails = generationErrorMessage(error);
-                                if (!firstError) firstError = errorDetails;
-                                hasFailure = true;
+                                firstFailure ??= error;
                                 setGenerationNodes((prev) => prev.map((node) => (node.id === rootId ? { ...node, metadata: { ...node.metadata, images: node.metadata?.images?.map((image) => (image.id === imageId ? { ...image, status: NODE_STATUS_ERROR, errorDetails } : image)) } } : node)));
                             } finally { release(); task.finish(rootId, signal); }
                             return false;
@@ -517,17 +515,17 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     );
                     controller.signal.throwIfAborted();
                     const failedReceipt = completed.find((result) => result.status === "rejected");
-                    if (!resultAccepted && !hasFailure) throw failedReceipt?.reason ?? new PluginError("PLUGIN_INACTIVE");
+                    // Let the command report the original model error once for the whole batch.
+                    if (!resultAccepted) throw failedReceipt?.reason ?? firstFailure ?? new PluginError("PLUGIN_INACTIVE");
                     setGenerationNodes((prev) =>
                         prev.map((node) =>
                             node.id === rootId
-                                ? { ...node, metadata: { ...node.metadata, status: resultAccepted ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: resultAccepted ? undefined : firstError || "全部图片生成失败" } }
+                                ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS, errorDetails: undefined } }
                                 : node,
                         ),
                     );
                     if (failedReceipt) throw failedReceipt.reason;
-                    if (hasFailure) toast.error(resultAccepted ? "部分图片生成失败" : firstError || "生成失败", workbenchMessageOptions.error);
-                    if (!resultAccepted) throw new PluginError("PLUGIN_OPERATION_FAILED");
+                    if (firstFailure) toast.error("部分图片生成失败", workbenchMessageOptions.error);
                     return;
                 }
 

@@ -38,6 +38,9 @@ const subject = z.object({ subjectKind: z.enum(["user", "group"]), subject: z.st
 const memberWrite = subject.extend({ role: z.enum(["manager", "editor", "viewer"]) });
 const grantSubject = z.object({ userId: z.number().int().safe().positive() }).strict();
 const grantWrite = grantSubject.extend({ limit: z.number().int().safe().nonnegative(), expiresAt: z.number().int().safe().positive() });
+const ownGrants = z.object({ data: z.object({ grants: z.array(z.object({
+    userId: z.number().int().positive(), enabled: z.boolean(), expiresAt: z.number().int(),
+})) }) });
 const billingPatch = z.object({ enabled: z.boolean() }).strict();
 const generationResolution = grantSubject.extend({ requestId: requestIdSchema, resolution: z.enum(["release", "charge"]) });
 const statusSchema = z.object({ data: z.object({
@@ -192,6 +195,23 @@ export function createHostedBoards(options: {
         return board.id === boardId && board.active ? { board: { ...board, canManageSharing: canManageSharing === true } } : {};
     }
 
+    async function lacksImageGrant(auth: BoardRequest, boardId: string) {
+        const current = await currentBoard(auth, boardId);
+        if (current.response) {
+            await current.response.body?.cancel();
+            return false;
+        }
+        if (!current.board || !allowEdit(current.board)) return false;
+        const response = await metadata(auth, { action: "grant.self", id: boardId });
+        if (!response.ok) {
+            await response.body?.cancel();
+            return false;
+        }
+        const parsed = ownGrants.safeParse(await response.json());
+        return parsed.success && !parsed.data.data.grants.some((grant) =>
+            grant.userId === auth.userId && grant.enabled && grant.expiresAt * 1000 > Date.now());
+    }
+
     async function boardWithCurrentTitle(board: Board) {
         const lease = await acquire(board.id);
         try {
@@ -309,6 +329,17 @@ export function createHostedBoards(options: {
             if (res.destroyed) {
                 await response.body?.cancel();
                 return;
+            }
+            if (response.status === 404 && !response.headers.has("X-Canvas-Request-ID") &&
+                (response.headers.get("Content-Type") ?? "").includes("application/json")) {
+                const result = await response.json();
+                if (result?.error?.code === "CANVAS_NOT_FOUND" && await lacksImageGrant(auth, board.id).catch(() => false)) {
+                    return void res.status(403).json({ error: {
+                        code: "BOARD_IMAGE_GRANT_REQUIRED",
+                        message: `用户 ${auth.userId} 缺少有效的生图授权。请联系画板管理员在「共享设置 → 生图授权」中设置额度和到期时间。板主也需授权。上限设为 0 时，需确认后才能用个人余额或普通订阅。`,
+                    } });
+                }
+                return sendGateway(res, response, result);
             }
             return sendGateway(res, response);
         }
