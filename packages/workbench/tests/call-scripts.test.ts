@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { lexer, walkTokens } from "marked";
 import { builtinCallScripts } from "@infinite-canvas/model-runtime/call-scripts/builtin";
+import { executeModel, type ModelRun } from "@infinite-canvas/model-runtime/execute";
+import type { ScriptHost } from "@infinite-canvas/model-runtime/script";
 import type { CallScript } from "@infinite-canvas/shared/models";
 
 // 只运行真实脚本 main；网络、流事件与素材转换使用固定样例，不需要账号。
@@ -845,6 +847,31 @@ for (const response of [
 // xAI 官方 JSON 示例：本地素材使用 data URL；音频文件参考需渠道另行开通权限。
 const grokVideoEndpoint = root + "/v1/videos/";
 const grokGenerations = fixtures.find((fixture) => fixture.id === "grok-video-generations")!;
+test("Grok 查询传递限流等待时间和审核结果，提交失败不触发续查", async () => {
+    const script = builtinCallScripts.find((item) => item.id === grokGenerations.id)!;
+    const run: ModelRun = {
+        action: "video-query",
+        taskId: "task-1",
+        call: { scriptId: script.id, script: script.source },
+        config: { baseUrl: root, model: "grok-imagine-video-1.5", apiKey: "test-key", systemPrompt: "", reasoningEffort: "auto" },
+        scripts: { scripts: [], removedBuiltinIds: [], pluginScripts: [] },
+        options: options.video,
+    };
+    const host: ScriptHost = {
+        mapUrl: (url) => url,
+        toBlob: async () => imageBlob,
+        toDataUrl: async () => imageData,
+        toPublicUrl: async () => imageUrl,
+        fetch: async () => new Response(null, { status: 429, headers: { "Retry-After": "4" } }),
+    };
+    await assert.rejects(executeModel(run, host), { code: "MODEL_LIMITED", retryAfterMs: 4000 });
+    await assert.rejects(executeModel({ ...run, action: "video", taskId: undefined }, host), { code: "MODEL_LIMITED", retryAfterMs: undefined });
+    host.fetch = async () => Response.json({ status: "failed", error: { code: "imagine:content-moderated" } });
+    const state = await executeModel({ ...run, action: "video-query" }, host);
+    assert.equal(state.status, "failed");
+    assert.match(state.message ?? "", /未通过内容审核/);
+});
+
 const grokVideoCases = [
     { name: "文生视频，不发送空参考列表", input: {}, data: {} },
     { name: "参考模式无素材时仍是文生视频", input: { options: { mode: "reference" } }, data: {} },

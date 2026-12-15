@@ -3,6 +3,7 @@ import { modelAssetUrl, type ModelAsset, ModelExecutionError } from "@infinite-c
 import { modelConnectionFingerprint } from "@infinite-canvas/shared/channels";
 
 import { clampVideoSeconds, computeVideoSize, inferVideoRatio } from "@workbench/lib/media-size";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 import { readMediaBlob, uploadMediaFile, type UploadedFile } from "@workbench/services/file-storage";
 import { boolConfig, channelWrites, encodeGroupModel, findGroupModel, resolveModelRequestConfig, type AiConfig } from "@workbench/stores/use-config-store";
 import { callScriptsReady } from "@workbench/stores/use-call-script-store";
@@ -25,17 +26,29 @@ export function videoChannelFingerprint(config: AiConfig, model: string, token: 
 }
 
 export async function waitForVideoGenerationTask(config: AiConfig | (() => Promise<AiConfig>), task: VideoGenerationTask, options?: ModelRequestOptions): Promise<VideoGenerationResult> {
-    for (let attempt = 0; attempt < 120; attempt += 1) {
+    const intervalMs = 2500;
+    const attempts = 120;
+    let remainingWaitMs = (attempts - 1) * intervalMs;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
         if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
         const current = typeof config === "function" ? await config() : config;
         options?.signal?.throwIfAborted();
-        const state = await pollVideoGenerationTask(current, task, options);
-        if (state.status === "completed") return state.result;
-        if (state.status === "failed") {
-            throw new ModelExecutionError("MODEL_TASK_FAILED", state.error);
+        let waitMs = intervalMs;
+        try {
+            const state = await pollVideoGenerationTask(current, task, options);
+            if (state.status === "completed") return state.result;
+            if (state.status === "failed") throw new ModelExecutionError("MODEL_TASK_FAILED", state.error);
+        } catch (error) {
+            // 沿用原查询窗口，限流等待也计入其中。下一轮重新校验原任务和当前渠道。
+            if (!isHostedCanvas || !(error instanceof ModelExecutionError) || error.code !== "MODEL_LIMITED" || !error.retryAfterMs) {
+                throw error;
+            }
+            waitMs = Math.max(intervalMs, error.retryAfterMs);
+            if (waitMs > remainingWaitMs) throw error;
         }
-        if (attempt === 119) break;
-        await delay(2500, options?.signal);
+        if (waitMs > remainingWaitMs) break;
+        remainingWaitMs -= waitMs;
+        await delay(waitMs, options?.signal);
     }
     throw new ModelExecutionError("MODEL_TASK_PAUSED");
 }

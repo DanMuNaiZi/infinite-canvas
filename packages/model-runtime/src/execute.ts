@@ -93,8 +93,19 @@ export async function executeModel<A extends ModelAction>(run: ModelRun & { acti
             taskId: action === "video-query" ? run.taskId : undefined,
         }, host);
     } catch (error) {
-        if (action === "video-query" && axios.isAxiosError(error) && error.response?.status === 200 && error.response.data?.error) {
-            return { status: "failed", message: getModelErrorMessage(error.response.data) } as ModelResults[A];
+        if (action === "video-query" && axios.isAxiosError(error) && error.response) {
+            const { status, data, headers } = error.response;
+            if (status === 200 && data?.error) {
+                const message = data.error.code === "imagine:content-moderated"
+                    ? "视频未通过内容审核，请调整提示词或参考素材后再生成。"
+                    : getModelErrorMessage(data);
+                return { status: "failed", message } as ModelResults[A];
+            }
+            if (status === 429 && error.config?.method === "get") {
+                const seconds = Number(headers["retry-after"]);
+                const retryAfterMs = Number.isSafeInteger(seconds) && seconds > 0 ? seconds * 1000 : undefined;
+                throw new ModelExecutionError("MODEL_LIMITED", getModelErrorMessage(data) ?? "视频状态查询过于频繁，请稍后查询原任务。", retryAfterMs);
+            }
         }
         throw toModelError(error, host.proxied);
     }
