@@ -17,6 +17,7 @@ import { collectStorageReferences, collectStringValues, referenceCollections, ty
 import { logger } from "../utils/logger.js";
 import { archiveResources, archiveResourceSchema, type ArchiveInstall, type ArchiveResource } from "@infinite-canvas/shared/work-archive";
 import { archiveThreadSchema } from "@infinite-canvas/shared/chat";
+import { boardPaymentPreferenceSchema, type BoardPaymentPreference } from "@infinite-canvas/shared/model-http";
 import { applyAssetEdits, assetLibraryEditsSchema, type AssetLibraryEdits } from "@infinite-canvas/shared/sync-records";
 import { readDiskJson, writeDiskJson } from "./records.js";
 import { pluginSyncStorageKey, pluginSyncStoragePrefix, type PluginSyncDomainSnapshot } from "@infinite-canvas/shared/sync-data";
@@ -411,6 +412,24 @@ export class FsStorage {
 
     async isPublishedProject(key: string) {
         return this.hosted && (await this.read<string>("publishedProjects", key))?.value != null;
+    }
+
+    async readBoardPaymentPreference(boardId: string): Promise<BoardPaymentPreference> {
+        const record = await this.read("privateConfig", "board-payment-" + boardId);
+        return record ? boardPaymentPreferenceSchema.parse(record.value) : { mode: "first", revision: null };
+    }
+
+    saveBoardPaymentPreference(boardId: string, mode: "remind" | "automatic", revision: string | null | undefined) {
+        return this.commit(async () => {
+            const current = await this.readBoardPaymentPreference(boardId);
+            // A slow generation must never re-enable automatic payments after a more recent change.
+            if (revision === undefined) {
+                if (mode !== "remind" || current.mode === "first") return current;
+            } else if (revision !== current.revision) return null;
+            const value = { mode, revision: randomUUID() };
+            await this.replace("privateConfig", { key: "board-payment-" + boardId, value }, "board-payment");
+            return value;
+        });
     }
 
     canvasVideoConnection(projectId: string, receipt: { nodeId: string; identity: string; fingerprint?: string }, actorId?: number) {

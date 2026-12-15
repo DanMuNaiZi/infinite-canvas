@@ -42,6 +42,10 @@ const ownGrants = z.object({ data: z.object({ grants: z.array(z.object({
     userId: z.number().int().positive(), enabled: z.boolean(), expiresAt: z.number().int(),
 })) }) });
 const billingPatch = z.object({ enabled: z.boolean() }).strict();
+const paymentPreference = z.union([
+    z.object({ mode: z.literal("remind") }).strict(),
+    z.object({ mode: z.enum(["remind", "automatic"]), requestId: requestIdSchema, revision: z.string().uuid().nullable() }).strict(),
+]);
 const generationResolution = grantSubject.extend({ requestId: requestIdSchema, resolution: z.enum(["release", "charge"]) });
 const statusSchema = z.object({ data: z.object({
     requestId: requestIdSchema, actorId: z.number().int().positive(), status: z.string(),
@@ -320,6 +324,14 @@ export function createHostedBoards(options: {
         const nodeVersion = await storage.rememberBoardImageTarget(auth.userId + "-" + id.data, target);
         if (nodeVersion) headers.set("X-Canvas-Target-Revision", nodeVersion);
 
+        const automatic = req.get("X-Canvas-Automatic-Payment");
+        if (automatic) {
+            const preference = await (await auth.privateStorage()).readBoardPaymentPreference(board.id);
+            if (!confirmation || preference.mode !== "automatic" || preference.revision !== automatic) {
+                return void res.status(409).json({ error: { code: "BOARD_PAYMENT_CHANGED", message: "付费提醒设置已更改，请重新确认生图。" } });
+            }
+        }
+
         // The gateway owns idempotency and charging. A browser disconnect does not cancel archiving.
         const response = await fetch(options.gatewayOrigin + gatewayPrefix + "/" + board.id + rest.slice("/v1".length), {
             method: "POST", headers, body: Readable.toWeb(req) as ReadableStream<Uint8Array>,
@@ -336,7 +348,7 @@ export function createHostedBoards(options: {
                 if (result?.error?.code === "CANVAS_NOT_FOUND" && await lacksImageGrant(auth, board.id).catch(() => false)) {
                     return void res.status(403).json({ error: {
                         code: "BOARD_IMAGE_GRANT_REQUIRED",
-                        message: `用户 ${auth.userId} 缺少有效的生图授权。请画板管理员在「共享设置 → 成员」中点「按 ID 授权生图」，填写额度和到期时间。板主也需授权。上限设为 0 时，需确认后才能用个人余额或普通订阅。`,
+                        message: `用户 ${auth.userId} 缺少有效的生图授权。请画板管理员在「共享设置 → 成员」中点「按 ID 授权生图」，填写额度和到期时间。板主也需授权。上限设为 0 时，仅可用本人的余额或普通订阅。`,
                     } });
                 }
                 return sendGateway(res, response, result);
@@ -360,6 +372,33 @@ export function createHostedBoards(options: {
             });
             await sendGateway(res, response, archived.result);
         }
+    }
+
+    async function handlePaymentPreference(req: Request, res: Response, auth: BoardRequest, board: Board, method: string) {
+        if (method !== "GET" && method !== "PUT") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
+        const storage = await auth.privateStorage();
+        if (method === "GET") return void res.json({ data: await storage.readBoardPaymentPreference(board.id) });
+
+        await readBody(req, res);
+        const input = paymentPreference.parse(req.body);
+        if ("requestId" in input) {
+            if (!allowEdit(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+            // A package can become available between the quote and the confirmed submission.
+            const response = await fetch(options.gatewayOrigin + gatewayPrefix + "/" + board.id + "/generations/" + input.requestId, {
+                headers: gatewayHeaders(auth), redirect: "manual", signal: auth.signal,
+            });
+            if (!response.ok) return sendGateway(res, response);
+            const receipt = decodeGateway(statusSchema, await readGenerationResult(response)).data;
+            if (receipt.actorId !== auth.userId || receipt.requestId !== input.requestId || receipt.status !== "settled") {
+                return sendError(res, 409, "BOARD_PAYMENT_NOT_SETTLED");
+            }
+            if (receipt.source !== "wallet" && receipt.source !== "subscription") {
+                return void res.json({ data: await storage.readBoardPaymentPreference(board.id) });
+            }
+        }
+        const saved = await storage.saveBoardPaymentPreference(board.id, input.mode, "revision" in input ? input.revision : undefined);
+        if (!saved) return sendError(res, 409, "BOARD_PAYMENT_CHANGED");
+        res.json({ data: saved });
     }
 
     async function history(res: Response, auth: BoardRequest, board: Board, storage: FsStorage, match: RegExpExecArray) {
@@ -435,6 +474,7 @@ export function createHostedBoards(options: {
         if (resolved.response) return sendGateway(res, resolved.response);
         const { board } = resolved;
         if (!board) return sendError(res, 404, "BOARD_NOT_FOUND");
+        if (rest === "/payment-preference") return handlePaymentPreference(req, res, auth, board, method);
         if (rest === "/v1/models") {
             if (method !== "GET") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
             const response = await fetch(options.gatewayOrigin + gatewayPrefix + "/" + board.id + "/models", {

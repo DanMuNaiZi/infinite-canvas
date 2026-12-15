@@ -1,5 +1,8 @@
-import { fetchHosted } from "@workbench/lib/hosted-session";
-import { acceptBoardImageVersion, boardEndpoint, boardData } from "@workbench/lib/shared-boards";
+import { toast } from "sonner";
+import { boardPaymentPreferenceSchema, type BoardPaymentPreference } from "@infinite-canvas/shared/model-http";
+import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
+import { fetchHosted, hostedSessionSignal } from "@workbench/lib/hosted-session";
+import { acceptBoardImageVersion, boardEndpoint, boardData, boardJson, hostedBoardActor, hostedBoardScope } from "@workbench/lib/shared-boards";
 
 export function readBoardGeneration(board: string, request: string, signal?: AbortSignal) {
     return boardData<BoardGeneration>(boardEndpoint(board) + "/generations/" + encodeURIComponent(request), { signal });
@@ -19,37 +22,47 @@ export type BoardGeneration = {
     canCharge?: boolean;
     reservedQuota?: number;
 };
-export type BoardPaymentQuote = { source: "wallet" | "subscription"; max_quota: number; confirmation: string };
+type PaymentChoice = "cancel" | "once" | "remember";
+export type BoardPaymentPrompt = {
+    id: string;
+    source: "wallet" | "subscription";
+    maxQuota: number;
+    mode: BoardPaymentPreference["mode"] | undefined;
+    requoted: boolean;
+    answer: (choice: PaymentChoice) => void;
+};
 const listeners = new Set<() => void>();
-const pending = new Map<string, BoardPaymentQuote & { resolve: (allow: boolean) => void }>();
-let quotes: readonly [string, BoardPaymentQuote][] = [];
+let prompt: BoardPaymentPrompt | undefined;
+let paymentTurn = Promise.resolve();
 
-function emit() {
-    quotes = [...pending.entries()];
-    for (const listener of listeners) listener();
+export async function readPaymentPreference(board: string, signal: AbortSignal) {
+    return boardPaymentPreferenceSchema.parse(await boardData(boardEndpoint(board) + "/payment-preference", { signal }));
 }
 
-export const getBoardPaymentQuotes = () => quotes;
+export function savePaymentPreference(board: string, input: { mode: "remind" } | { mode: "remind" | "automatic"; requestId: string; revision: string | null }) {
+    return boardData<BoardPaymentPreference>(boardEndpoint(board) + "/payment-preference", boardJson("PUT", input));
+}
+
+export const getBoardPaymentPrompt = () => prompt;
 export function subscribeBoardPaymentQuotes(listener: () => void) {
     listeners.add(listener);
     return () => { listeners.delete(listener); };
 }
-export function answerBoardQuote(id: string, allow: boolean) { pending.get(id)?.resolve(allow); }
 
-function approveQuote(id: string, quote: BoardPaymentQuote, signal: AbortSignal) {
+async function approveQuote(quote: Omit<BoardPaymentPrompt, "answer">, signal: AbortSignal) {
     signal.throwIfAborted();
-    return new Promise<boolean>((resolve) => {
-        const finish = (allow: boolean) => {
-            pending.delete(id);
-            signal.removeEventListener("abort", abort);
-            emit();
-            resolve(allow);
-        };
-        const abort = () => finish(false);
-        signal.addEventListener("abort", abort, { once: true });
-        pending.set(id, { ...quote, resolve: finish });
-        emit();
-    });
+    const decision = Promise.withResolvers<PaymentChoice>();
+    const abort = () => decision.resolve("cancel");
+    signal.addEventListener("abort", abort, { once: true });
+    prompt = { ...quote, answer: decision.resolve };
+    try {
+        for (const listener of listeners) listener();
+        return await decision.promise;
+    } finally {
+        signal.removeEventListener("abort", abort);
+        prompt = undefined;
+        for (const listener of listeners) listener();
+    }
 }
 
 export async function requestBoardImage(board: string, input: RequestInfo | URL, init?: RequestInit) {
@@ -57,9 +70,11 @@ export async function requestBoardImage(board: string, input: RequestInfo | URL,
     const browserRequest = new Request(urlInput, init);
     const url = new URL(browserRequest.url);
     if (url.origin !== location.origin || !/^\/v1\/images\/(generations|edits)$/.test(url.pathname) || browserRequest.method !== "POST" || url.search) {
-        return new Response(JSON.stringify({ error: { message: "共享画板的生图专包支持同步文生图和图片编辑。" } }), { status: 400, headers: { "Content-Type": "application/json" } });
+        return Response.json({ error: { message: "共享画板支持同步文生图和图片编辑。" } }, { status: 400 });
     }
-    const signal = browserRequest.signal;
+    const actor = hostedBoardActor();
+    const session = hostedSessionSignal();
+    const signal = session ? AbortSignal.any([browserRequest.signal, session]) : browserRequest.signal;
     const requestId = crypto.randomUUID();
     const path = boardEndpoint(board) + url.pathname;
     const body = await browserRequest.blob();
@@ -89,16 +104,47 @@ export async function requestBoardImage(board: string, input: RequestInfo | URL,
     let response = await submit();
     while (response.status === 402) {
         const quote = (await response.clone().json().catch(() => null))?.error;
-        if (quote?.code !== "CANVAS_PAYMENT_CONFIRMATION_REQUIRED" || !["wallet", "subscription"].includes(quote.source) ||
-            !Number.isSafeInteger(quote.max_quota) || quote.max_quota < 0 || typeof quote.confirmation !== "string" || !quote.confirmation ||
+        if (response.headers.get("X-Canvas-Request-ID") !== requestId || quote?.code !== "CANVAS_PAYMENT_CONFIRMATION_REQUIRED" ||
+            !["wallet", "subscription"].includes(quote.source) || !Number.isSafeInteger(quote.max_quota) || quote.max_quota <= 0 ||
+            typeof quote.confirmation !== "string" || !quote.confirmation ||
             headers.get("X-Canvas-Payment-Confirmation") === quote.confirmation) return response;
         await response.body?.cancel();
-        if (!await approveQuote(requestId, quote, signal)) {
+
+        // Batch requests wait for the first paid receipt before applying the user's choice.
+        const previous = paymentTurn;
+        const turn = Promise.withResolvers<void>();
+        paymentTurn = turn.promise;
+        await previous;
+        try {
+            const preference = await readPaymentPreference(board, signal).catch(() => undefined);
             signal.throwIfAborted();
-            return new Response(JSON.stringify({ error: { message: "本次生图已取消，未进行常规扣费。" } }), { status: 400, headers: { "Content-Type": "application/json" } });
+            const requoted = headers.has("X-Canvas-Payment-Confirmation");
+            const automatic = preference?.mode === "automatic" && !requoted;
+            const choice = automatic ? "once" : await approveQuote({
+                id: requestId, source: quote.source, maxQuota: quote.max_quota, mode: preference?.mode, requoted,
+            }, signal);
+            signal.throwIfAborted();
+            if (choice === "cancel" || !actor || actor !== hostedBoardActor() || board !== hostedBoardScope()) {
+                return Response.json({ error: { message: "本次生图已取消，未进行个人扣费。" } }, { status: 400 });
+            }
+            const saveChoice = preference && (preference.mode === "first" || choice === "remember");
+            if (!saveChoice) turn.resolve();
+            if (automatic) headers.set("X-Canvas-Automatic-Payment", preference.revision);
+            else headers.delete("X-Canvas-Automatic-Payment");
+            headers.set("X-Canvas-Payment-Confirmation", quote.confirmation);
+            response = await submit();
+            if (saveChoice && response.ok && !signal.aborted && actor === hostedBoardActor() && board === hostedBoardScope()) {
+                try {
+                    await savePaymentPreference(board, {
+                        mode: choice === "remember" ? "automatic" : "remind", requestId, revision: preference.revision,
+                    });
+                } catch {
+                    toast.warning("生图已完成，付费提醒设置保存失败。请在「生图额度与历史」中核对。", workbenchMessageOptions.warning);
+                }
+            }
+        } finally {
+            turn.resolve();
         }
-        headers.set("X-Canvas-Payment-Confirmation", quote.confirmation);
-        response = await submit();
     }
     if (response.ok) acceptBoardImageVersion(response.headers.get("X-Canvas-Document-Before"), response.headers.get("X-Canvas-Document-After"));
     return response;

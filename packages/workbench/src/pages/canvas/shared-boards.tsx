@@ -1,5 +1,8 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
-import { answerBoardQuote, getBoardPaymentQuotes, subscribeBoardPaymentQuotes, readBoardGeneration, type BoardGeneration } from "@workbench/lib/board-generation";
+import {
+    getBoardPaymentPrompt, subscribeBoardPaymentQuotes, readBoardGeneration, readPaymentPreference, savePaymentPreference,
+    type BoardGeneration, type BoardPaymentPrompt,
+} from "@workbench/lib/board-generation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, Settings2, Share2, Users } from "lucide-react";
 import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
@@ -110,12 +113,32 @@ export function useBoardGenerationHistory(id: string) {
 export function BoardUsage({ id, canResolve, onClose }: { id: string; canResolve: boolean; onClose: () => void }) {
     const base = boardEndpoint(id);
     const grants = useQuery({ queryKey: ["hosted-board-usage", id], queryFn: ({ signal }) => boardData<BoardMembers & { packageRemaining?: number }>(base + "/generation-grants", { signal }), staleTime: 0 });
+    const payment = useQuery({
+        queryKey: ["hosted-board-payment", id, hostedBoardActor()],
+        queryFn: ({ signal }) => readPaymentPreference(id, signal),
+        staleTime: 0,
+    });
     const history = useBoardGenerationHistory(id);
     const [pending, setPending] = useState<{ requestId: string; userId: number; resolution: "release" | "charge" }>();
     const [saving, setSaving] = useState(false);
     const [resolutionError, setResolutionError] = useState("");
+    const [paymentError, setPaymentError] = useState("");
     const charges = { wallet: "个人余额", subscription: "普通订阅", infinite_canvas: "无限画布专包" };
     const statuses = { submitted: "生成中", settled: "已结算", released: "已释放", reconcile_required: "待对账", confirmation_required: "待确认" };
+
+    async function restoreReminders() {
+        if (saving) return;
+        setSaving(true);
+        setPaymentError("");
+        try {
+            await savePaymentPreference(id, { mode: "remind" });
+            await payment.refetch();
+        } catch (error) {
+            setPaymentError(errorMessage(error));
+        } finally {
+            setSaving(false);
+        }
+    }
 
     async function confirmResolution() {
         if (!canResolve || !pending || saving) return;
@@ -140,9 +163,20 @@ export function BoardUsage({ id, canResolve, onClose }: { id: string; canResolve
             {grants.data?.grants.map((item) => <p key={item.userId}>
                 用户 {item.userId} 的板内专包额度 · 剩余 {quota.format(Math.max(0, item.limit - item.used - item.reserved))} / {quota.format(item.limit)} · {item.enabled ? new Date(item.expiresAt * 1000).toLocaleString("zh-CN") + " 到期" : "已撤销"}
             </p>)}
+            <section className="flex flex-wrap items-center gap-3 border-y border-border py-3">
+                <div className="min-w-48 flex-1 space-y-1">
+                    <h3 className="font-semibold">我的付费提醒</h3>
+                    {payment.isError ? <p role="alert" className="text-destructive">无法读取付费提醒设置，请刷新。</p>
+                        : payment.data && <p className="text-muted-foreground">{payment.data.mode === "automatic"
+                            ? "此画板专包不可用时，自动使用我的余额或普通订阅支付。"
+                            : "使用个人余额或普通订阅前，先向我确认本次费用。"}</p>}
+                    {paymentError && <p role="alert" className="text-destructive">{paymentError}</p>}
+                </div>
+                {payment.data?.mode === "automatic" && <Button size="sm" variant="outline" disabled={saving} onClick={() => void restoreReminders()}>恢复付费提醒</Button>}
+            </section>
             <div className="flex justify-between gap-3">
                 <h3 className="self-center font-semibold">生图记录</h3>
-                <Button variant="outline" size="sm" onClick={() => { void grants.refetch(); void history.refetch(); }}>刷新</Button>
+                <Button variant="outline" size="sm" onClick={() => { void grants.refetch(); void history.refetch(); void payment.refetch(); }}>刷新</Button>
             </div>
             {history.data?.length === 0 && <p className="text-muted-foreground">暂无生图记录。</p>}
             <ul className="divide-y divide-border">
@@ -179,16 +213,34 @@ export function BoardUsage({ id, canResolve, onClose }: { id: string; canResolve
 
 
 export function BoardPaymentDialog() {
-    const quotes = useSyncExternalStore(subscribeBoardPaymentQuotes, getBoardPaymentQuotes);
-    const active = quotes[0];
-    if (!active) return null;
-    const [request, quote] = active;
+    const quote = useSyncExternalStore(subscribeBoardPaymentQuotes, getBoardPaymentPrompt);
+    return quote && <PaymentPrompt key={quote.id} quote={quote} />;
+}
+
+function PaymentPrompt({ quote }: { quote: BoardPaymentPrompt }) {
+    const [consent, setConsent] = useState(false);
+    const [remember, setRemember] = useState(false);
+    const needsConsent = !quote.mode || quote.mode === "first";
     const source = quote.source === "wallet" ? "个人余额" : "普通订阅";
-    return <CanvasDialog key={request} title="确认本次生图费用" open onClose={() => answerBoardQuote(request, false)} width={490}>
-        <p className="text-sm leading-6">本次无法使用无限画布专包。确认后将从你的{source}扣费，最高 {quota.format(quote.max_quota)} 额度。</p>
+    return <CanvasDialog title="确认本次生图费用" open onClose={() => quote.answer("cancel")} width={490}>
+        <div className="generation-workspace-controls space-y-3 text-sm leading-6">
+            <p>{quote.requoted ? "报价已更新，请重新确认。" : "本次无法使用无限画布专包。"}将从你的<strong>{source}</strong>扣除最多 <strong className="tabular-nums">{quota.format(quote.maxQuota)}</strong> 额度。</p>
+            {needsConsent && <label className="flex items-center gap-2">
+                <input type="checkbox" className="workbench-checkbox size-4 shrink-0" checked={consent} onChange={(event) => setConsent(event.target.checked)} />
+                我同意使用{source}支付本次生图费用
+            </label>}
+            {!quote.mode ? <p role="status" className="text-xs text-muted-foreground">暂时无法读取付费提醒设置，本次需手动确认。</p>
+                : quote.mode !== "automatic" && <div className="space-y-1">
+                    <label className="flex items-center gap-2">
+                        <input type="checkbox" className="workbench-checkbox size-4 shrink-0" checked={remember} onChange={(event) => setRemember(event.target.checked)} />
+                        在此画板不再提醒
+                    </label>
+                    <p className="pl-6 text-xs leading-5 text-muted-foreground">仍优先用专包。专包不可用时，按主站设置自动使用我的余额或普通订阅，含批量生图。可在「生图额度与历史」恢复提醒。</p>
+                </div>}
+        </div>
         <footer className="mt-4 flex justify-end gap-2">
-            <Button data-cancel variant="outline" onClick={() => answerBoardQuote(request, false)}>取消</Button>
-            <Button onClick={() => answerBoardQuote(request, true)}>确认本次费用</Button>
+            <Button data-cancel variant="outline" onClick={() => quote.answer("cancel")}>取消</Button>
+            <Button disabled={needsConsent && !consent} onClick={() => quote.answer(remember ? "remember" : "once")}>确认本次费用</Button>
         </footer>
     </CanvasDialog>;
 }

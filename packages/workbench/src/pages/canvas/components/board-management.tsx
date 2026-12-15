@@ -50,9 +50,10 @@ function GrantStatus({ grant, role, billingEnabled }: { grant?: BoardGrant; role
         <div className="flex flex-wrap items-center gap-1">
             {expired ? <><Clock className="size-3.5" />已过期</> : viewer ? "仅查看，授权暂不可用" : <>
                 {role && <CircleCheck className="size-3.5 text-(--workbench-message-success)" />}
-                {billingEnabled && grant.limit > 0 ? `剩余 ${quota.format(left)} / ${quota.format(grant.limit)}` : "每次确认个人支付"}
+                {billingEnabled && grant.limit > 0 ? `板内剩余 ${quota.format(left)} / ${quota.format(grant.limit)}` : "本人余额或普通订阅"}
             </>}
         </div>
+        {!expired && !viewer && billingEnabled && grant.limit === 0 && <p className="text-muted-foreground">板内专包上限为 0</p>}
         {!role && !expired && <p className="text-muted-foreground">需通过分组取得编辑权限</p>}
         {billingEnabled && grant.limit > 0 && !expired && !viewer && <div className="h-1.5 max-w-52 overflow-hidden rounded-full bg-muted" role="meter"
             aria-label="专包额度已用和预留" aria-valuemin={0} aria-valuemax={grant.limit} aria-valuenow={grant.limit - left}>
@@ -200,7 +201,7 @@ export function BoardManagement({ id, onClose }: { id: string; onClose: () => vo
             <p className="min-w-0 truncate" title={board.title}>{board.title}</p>
             <span className="flex items-center gap-1.5 text-xs">
                 <span className={`size-2 rounded-full ${board.billingEnabled ? "bg-(--workbench-message-success)" : "bg-muted-foreground"}`} />
-                专包计费{board.billingEnabled ? "已开启" : "已关闭"}
+                {board.billingEnabled ? "专包优先，额度不足时个人支付" : "个人支付"}
             </span>
         </div>
         <Tabs value={tab} onValueChange={(next) => { setTab(next); setSearch(""); setError(""); }} className="gap-4 text-sm">
@@ -260,8 +261,8 @@ export function BoardManagement({ id, onClose }: { id: string; onClose: () => vo
             <TabsContent value="settings" className="space-y-5">
                 <div className="flex items-center justify-between gap-4">
                     <div className="space-y-1">
-                        <h3 className="font-medium">无限画布专包计费</h3>
-                        <p className="text-muted-foreground">开启后优先使用生成者自己的专包和板内额度。无法使用时，须本人确认个人支付。</p>
+                        <h3 className="font-medium">优先使用无限画布专包</h3>
+                        <p className="text-muted-foreground">专包或板内额度不足、未开通专包或关闭此选项时，改用生成者的余额或普通订阅。首次付费由本人勾选确认，之后可自行关闭提醒。</p>
                     </div>
                     <Switch aria-label="无限画布专包计费" checked={board.billingEnabled} disabled={busy || !board.canConfigureBilling}
                         onCheckedChange={(enabled) => void update("", "PATCH", { enabled })} />
@@ -296,7 +297,7 @@ export function BoardManagement({ id, onClose }: { id: string; onClose: () => vo
                 <label className="grid gap-1.5">专包用量上限（额度）<Input type="number" required min={minimum} step="1" value={limit} disabled={busy}
                     onChange={(event) => setLimit(event.target.value)} /></label>
                 <p className="text-xs text-muted-foreground">{minimum > 0 && `上限不能低于已用和预留合计 ${quota.format(minimum)}。`}
-                    {board.billingEnabled ? "填写 0 需本人逐次确认用余额或普通订阅支付。正数为本板上限，仍需生成者持有专包。" : "专包计费已关闭。每次生图需本人确认用余额或普通订阅支付。"}
+                    {board.billingEnabled ? "填写正数可优先使用本人的专包。填写 0 或剩余额度不足时，使用本人的余额或普通订阅。" : "专包计费已关闭，使用生成者的余额或普通订阅。"}
                 </p>
                 <label className="grid gap-1.5">到期时间<Input type="datetime-local" required value={expires} disabled={busy} onChange={(event) => setExpires(event.target.value)} /></label>
                 <div className="flex gap-2">{[1, 7, 30, 90].map((days) => <Button key={days} type="button" variant="outline" size="sm" disabled={busy}

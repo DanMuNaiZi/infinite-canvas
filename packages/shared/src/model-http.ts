@@ -2,6 +2,12 @@ import { z } from "zod";
 import type { VideoTaskIdentity } from "./model-execution.js";
 import type { ModelCallUpstream } from "./model-calls.js";
 
+export const boardPaymentPreferenceSchema = z.union([
+    z.object({ mode: z.literal("first"), revision: z.null() }),
+    z.object({ mode: z.enum(["remind", "automatic"]), revision: z.string().uuid() }),
+]);
+export type BoardPaymentPreference = z.infer<typeof boardPaymentPreferenceSchema>;
+
 export const modelErrorMessages = {
     MODEL_LIST_AUTH: "无法获取模型列表，请检查分组密钥和访问权限。",
     MODEL_LIST_LIMITED: "获取模型列表的请求过于频繁或额度不足，请稍后重试。",
