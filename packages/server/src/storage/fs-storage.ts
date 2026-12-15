@@ -6,7 +6,7 @@ import { tryLock } from "fs-native-extensions";
 import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual } from "node:util";
 import { Readable } from "node:stream";
-import { canvasDocumentSchema, type CanvasDocument, type CanvasNodeImage, type PluginStandaloneWork } from "@infinite-canvas/shared/canvas/schema/canvas";
+import { canvasDocumentSchema, canvasVideoIdentity, isWebVideoTaskOwner, type CanvasDocument, type CanvasNodeImage, type PluginStandaloneWork } from "@infinite-canvas/shared/canvas/schema/canvas";
 import {
     canCompareChatSync, canCompareWorkSync, chatSyncBaseline, nextRecordUpdatedAt, ordinaryChatWrite, projectDeletionSchema, sameChatSyncRecord, sameWorkOwner,
     serializeCanvasDocument, serializeStandaloneWork, serializeStorageData, storedChatSyncRecord, storedWorkSyncRecord, StorageError, workSyncBaseline,
@@ -27,6 +27,7 @@ const directories: Record<string, string> = {
     imageRecords: "records/image", videoRecords: "records/video", audioRecords: "records/audio", agentRecords: "records/agent", chats: "chats",
     images: "assets/images", previews: "assets/previews", media: "assets/media", privateChannels: "private/channels", privateConfig: "private/config", task: "private/task",
     generatedImages: "private/generated-images", publishedProjects: "private/published-projects", boardImageTargets: "private/board-image-targets", boardImageResults: "private/board-image-results",
+    videoConnections: "private/video-connections",
 };
 export const publicStorageCollections = ["projects", "works", "library", "scripts", "state", "preferences", "imageRecords", "videoRecords", "audioRecords", "agentRecords", "chats", "images", "previews", "media"] as const;
 const binaryDirectories = ["assets/images", "assets/previews", "assets/media"];
@@ -273,6 +274,7 @@ export class FsStorage {
         await writeDiskJson(this.recordPath(collection, record.key), record);
         if (this.hosted && collection === "projects" && record.value === null) {
             await rm(this.recordPath("generatedImages", record.key), { force: true });
+            await rm(this.recordPath("videoConnections", record.key), { force: true });
         }
         this.notify(collection, record.key, clientId);
         return record;
@@ -409,6 +411,30 @@ export class FsStorage {
 
     async isPublishedProject(key: string) {
         return this.hosted && (await this.read<string>("publishedProjects", key))?.value != null;
+    }
+
+    canvasVideoConnection(projectId: string, receipt: { nodeId: string; identity: string; fingerprint?: string }, actorId?: number) {
+        return this.commit(async () => {
+            const document = (await this.read<CanvasDocument>("projects", projectId))?.value;
+            const node = document?.nodes.find((item) => item.id === receipt.nodeId);
+            const task = node?.metadata?.webVideoTask;
+            if (!node || !task || !isWebVideoTaskOwner(projectId, node, task) || task.actorId !== actorId ||
+                await canvasVideoIdentity(task) !== receipt.identity) return null;
+
+            // 与项目写入共用队列。回执只可首次绑定，不能用编辑后的任务覆盖原连接。
+            const file = this.recordPath("videoConnections", projectId);
+            const records = await readDiskJson<Record<string, { identity: string; fingerprint: string }>>(file) ?? {};
+            const key = JSON.stringify([actorId, node.id, task.runId]);
+            const saved = records[key];
+            if (saved) {
+                if (saved.identity !== receipt.identity || (receipt.fingerprint && saved.fingerprint !== receipt.fingerprint)) return null;
+                return saved.fingerprint;
+            }
+            if (!receipt.fingerprint) return null;
+            records[key] = { identity: receipt.identity, fingerprint: receipt.fingerprint };
+            await writeDiskJson(file, records);
+            return receipt.fingerprint;
+        });
     }
 
     async readPublication(key: string) {

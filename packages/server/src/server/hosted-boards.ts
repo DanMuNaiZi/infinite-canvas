@@ -7,7 +7,7 @@ import { archiveThreadSchema } from "@infinite-canvas/shared/chat";
 import { canvasDocumentSchema } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { StorageError } from "@infinite-canvas/shared/storage-data";
 import { FsStorage } from "../storage/fs-storage.js";
-import { hostedAssetBytes, mountStorage } from "./storage.js";
+import { hostedAssetBytes, mountStorage, videoConnectionSchema } from "./storage.js";
 
 const prefix = "/api/canvas/boards";
 const gatewayPrefix = "/api/canvas/internal/boards";
@@ -460,6 +460,15 @@ export function createHostedBoards(options: {
                 const saved = await storage.saveBoardDocument(boardId, document, version, clientId);
                 if (!saved.saved) return void res.status(409).json({ error: { code: "BOARD_VERSION_CONFLICT" }, version: saved.version });
                 return void res.json({ document: saved.document, version: saved.version, role: board.role, canConfigureBilling: board.canConfigureBilling });
+            }
+            if (rest === "/video-connection" && method === "POST") {
+                if (!allowEdit(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+                await readBody(req, res);
+                const input = videoConnectionSchema.parse(req.body);
+                const checked = await currentBoard(auth, boardId);
+                if (checked.response) return sendGateway(res, checked.response);
+                if (!checked.board || !allowEdit(checked.board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+                return void res.json(await storage.canvasVideoConnection(boardId, input, auth.userId));
             }
             if (rest === "/storage/events" && method === "GET") {
                 auth.watch(storage, async () => {

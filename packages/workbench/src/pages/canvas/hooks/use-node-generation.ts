@@ -26,6 +26,7 @@ import { createVideoGenerationTask, isVideoTaskFailed, resolveGeneratedVideo, vi
 import type { UploadedFile } from "@workbench/services/file-storage";
 import { useConfigStore, useEffectiveConfig, type AiConfig } from "@workbench/stores/use-config-store";
 import { useAssetStore } from "@workbench/stores/use-asset-store";
+import { getBoardStatus, hostedBoardActor, hostedBoardScope } from "@workbench/lib/shared-boards";
 import { getDataUrlByteSize } from "@workbench/lib/image-utils";
 import { fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
 import { audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@workbench/lib/canvas/canvas-node-factory";
@@ -164,11 +165,11 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
         return true;
     }, []);
 
-    const releaseWebSubmission = useCallback((nodeId: string, submissionId: string) => {
+    const releaseWebSubmission = useCallback((nodeId: string, submissionId: string, error?: unknown) => {
         if (session.signal.aborted || session.getSnapshot().nodes.find((node) => node.id === nodeId)?.metadata?.webVideoSubmissionId !== submissionId) return;
         const request = generationRequestsRef.current.get(nodeId);
         if (request?.webVideoSubmissionId === submissionId) request.webVideoSubmissionId = undefined;
-        setGenerationNodes((nodes) => nodes.map((node) => node.id === nodeId ? resetWebVideoSubmission(node) : node));
+        setGenerationNodes((nodes) => nodes.map((node) => node.id === nodeId && node.metadata?.webVideoSubmissionId === submissionId ? resetWebVideoSubmission(node, error) : node));
     }, [session, setGenerationNodes]);
 
     const mediaReceipt = useCallback((nodeId: string, signal: AbortSignal, taskId: string | undefined, onAccepted: () => void) => {
@@ -196,7 +197,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
             const current = session.getSnapshot().nodes.find((node) => node.id === binding.nodeId);
             if (!current || !isWebVideoTaskOwner(projectId, current, binding) || !sameWebVideoTask(current.metadata?.webVideoTask, binding) || generationRequestsRef.current.get(binding.nodeId) !== request) throw new PluginError("PLUGIN_INACTIVE", { cause: error });
             const failed = isVideoTaskFailed(error);
-            const errorDetails = generationErrorMessage(failed ? new ModelExecutionError("MODEL_TASK_FAILED") : error);
+            const errorDetails = generationErrorMessage(error);
             setGenerationNodes((nodes) => nodes.map((node) => node.id === binding.nodeId
                 ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails, webVideoTask: failed ? undefined : binding } } : node));
             throw error;
@@ -241,7 +242,11 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 return;
             }
             if (submissionId) {
-                const binding: CanvasWebVideoTask = { projectId, nodeId, sourceId: request.originNodeId, runId: submissionId, id: videoTask.id, model: videoTask.model, scriptId: videoTask.scriptId, script: videoTask.script, paused: false };
+                const binding: CanvasWebVideoTask = {
+                    projectId, nodeId, sourceId: request.originNodeId, runId: submissionId,
+                    id: videoTask.id, model: videoTask.model, scriptId: videoTask.scriptId, script: videoTask.script, paused: false,
+                    ...(hostedBoardScope() && { actorId: hostedBoardActor() }),
+                };
                 await observeWebVideo(request, binding, { originalFingerprint, onAccepted });
                 return;
             }
@@ -259,6 +264,10 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
             if (!saved || !isWebVideoTaskOwner(projectId, node, saved)) throw new ModelExecutionError("MODEL_TASK_CONFLICT");
             if (models.tasks) throw new ModelExecutionError("MODEL_CONFIG_MISSING");
             if (automatic && saved.paused) return;
+            if (hostedBoardScope() && (getBoardStatus().role === "viewer" || saved.actorId !== hostedBoardActor())) {
+                if (automatic) return;
+                throw new ModelExecutionError("MODEL_TASK_CONFLICT");
+            }
             const active = generationRequestsRef.current.get(node.id);
             if (active && !active.controller.signal.aborted) throw new PluginError("PLUGIN_INACTIVE");
             const controller = startGenerationRequest(node.id, saved.sourceId, node.id, new AbortController(), parentSignal);
@@ -338,7 +347,9 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
         recover();
         return session.on("document.committed", ({ operation }) => {
             if (operation !== "undo" && operation !== "redo") return;
-            if (session.getSnapshot().nodes.some((node) => node.metadata?.webVideoSubmissionId)) setGenerationNodes((nodes) => nodes.map(resetWebVideoSubmission));
+            if (session.getSnapshot().nodes.some((node) => node.metadata?.webVideoSubmissionId)) {
+                setGenerationNodes((nodes) => nodes.map((node) => resetWebVideoSubmission(node)));
+            }
             recover();
         });
         // 配置和普通编辑更新不会自行恢复或新建任务。
@@ -624,7 +635,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 if (!firstText) throw new PluginError("PLUGIN_OPERATION_FAILED");
             } catch (error) {
                 if (webVideoSubmissionId) {
-                    releaseWebSubmission(rootId, webVideoSubmissionId);
+                    releaseWebSubmission(rootId, webVideoSubmissionId, error);
                     throw error;
                 }
                 if (resultAccepted || controller.signal.aborted || isGenerationCanceled(error)) throw error;
@@ -795,7 +806,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 if (!applied) throw new PluginError("PLUGIN_INACTIVE");
             } catch (error) {
                 if (webVideoSubmissionId) {
-                    releaseWebSubmission(node.id, webVideoSubmissionId);
+                    releaseWebSubmission(node.id, webVideoSubmissionId, error);
                     throw error;
                 }
                 if (resultAccepted || controller.signal.aborted || isGenerationCanceled(error)) throw error;

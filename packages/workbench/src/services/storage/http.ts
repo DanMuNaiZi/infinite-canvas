@@ -214,6 +214,15 @@ export function createHttpStorage(connect = openLocalSocket, boardId?: string): 
             });
         },
         kind: "server", state, projects,
+        async canvasVideoConnection(task, identity, fingerprint) {
+            if (!isHostedCanvas || (board && task.projectId !== boardId)) return null;
+            const project = board || `/api/storage/projects/${encodeURIComponent(task.projectId)}`;
+            const response = await requestStorage(project + "/video-connection", {
+                method: "POST", headers: { "content-type": "application/json" },
+                body: JSON.stringify({ nodeId: task.nodeId, identity, fingerprint }),
+            });
+            return await response.json() as string | null;
+        },
         works: {
             ...collection("works"),
             async syncRecords() {

@@ -11,7 +11,11 @@ import { buffer } from "node:stream/consumers";
 import { archiveResourceSchema, decodeArchiveInstall } from "@infinite-canvas/shared/work-archive";
 import { chatSyncRecordSchema, projectDeletionSchema, StorageError, storageWriteSchema, workSyncRecordSchema } from "@infinite-canvas/shared/storage-data";
 import { publicStorageCollections, type FsStorage } from "../storage/fs-storage.js";
+import { videoChannelFingerprintSchema } from "@infinite-canvas/shared/model-http";
 
+export const videoConnectionSchema = z.object({
+    nodeId: z.string().min(1), identity: videoChannelFingerprintSchema, fingerprint: videoChannelFingerprintSchema.optional(),
+}).strict();
 const syncWriteSchema = z.object({ expected: z.string().regex(/^[a-f0-9]{64}$/).nullable(), next: pluginSyncSnapshotSchema, clientId: z.string() }).strict();
 const workSyncWriteSchema = syncWriteSchema.extend({ next: workSyncRecordSchema });
 const chatSyncWriteSchema = syncWriteSchema.extend({ next: chatSyncRecordSchema });
@@ -98,6 +102,13 @@ export function mountStorage(app: Express, storage: FsStorage, options?: { hoste
     app.get("/api/storage/:collection/:key", async (req, res) => {
         res.json(await storage.read(req.params.collection, req.params.key));
     });
+    if (options?.hosted) {
+        app.post("/api/storage/projects/:key/video-connection", express.json(), async (req, res) => {
+            const input = videoConnectionSchema.safeParse(req.body);
+            if (!input.success) throw new StorageError("STORAGE_INVALID");
+            res.json(await storage.canvasVideoConnection(req.params.key, input.data));
+        });
+    }
     app.patch("/api/storage/library/state", express.json({ limit: "30mb" }), async (req, res) => {
         const clientId = req.get("x-canvas-client-id");
         if (typeof clientId !== "string") throw new StorageError("STORAGE_INVALID");

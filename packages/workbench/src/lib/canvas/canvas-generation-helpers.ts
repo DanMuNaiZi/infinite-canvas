@@ -76,13 +76,18 @@ export function hasResumableVideoTask(projectId: string, node: ReadonlyCanvasNod
     return !localMode && !!task && !task.paused && isWebVideoTaskOwner(projectId, node, task);
 }
 
-export function resetWebVideoSubmission(node: CanvasNodeData): CanvasNodeData {
+export function resetWebVideoSubmission(node: CanvasNodeData, error?: unknown): CanvasNodeData {
     if (!node.metadata?.webVideoSubmissionId) return node;
     const metadata = { ...node.metadata };
     delete metadata.webVideoSubmissionId;
     if (node.type === CanvasNodeType.Video && !metadata.webVideoTask) {
         metadata.status = "error";
-        metadata.errorDetails = "未取得视频任务编号，请先核对已提交的生成，再决定是否重新生成。";
+        const uncertain = "未取得视频任务编号，请先核对已提交的生成，再决定是否重新生成。";
+        metadata.errorDetails = uncertain;
+        if (error instanceof ModelExecutionError) {
+            const ambiguous = ["MODEL_RESULT_MISSING", "MODEL_NETWORK", "MODEL_TIMEOUT", "MODEL_BAD_GATEWAY", "MODEL_FAILED"].includes(error.code);
+            metadata.errorDetails = ambiguous ? `${error.message} ${uncertain}` : error.message;
+        }
     }
     return { ...node, metadata };
 }

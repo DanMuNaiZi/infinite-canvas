@@ -44,6 +44,10 @@ function browserRun(call: ModelCall, options?: ModelRequestOptions) {
     return { call, config: call, scripts: useCallScriptStore.getState(), signal: options?.signal, onUpstream: options?.onUpstream };
 }
 
+function isHostedGrokVideo(scriptId: string) {
+    return isHostedCanvas && (scriptId === "grok-video-generations" || scriptId === "grok2api-video");
+}
+
 export function createBrowserModels(): ModelAdapter {
     return observeModels({
         async fetchText(config, protocol, url, init) {
@@ -84,6 +88,13 @@ export function createBrowserModels(): ModelAdapter {
                 if ("id" in submission) return submission;
                 const inputBlob = submission.result.url && temporaryUrls.get(submission.result.url);
                 return inputBlob ? { result: { blob: inputBlob } } : submission;
+            } catch (error) {
+                if (isHostedGrokVideo(call.scriptId) && error instanceof ModelExecutionError &&
+                    (error.code === "MODEL_NOT_FOUND" || error.code === "MODEL_BUSY") &&
+                    (!error.detail || error.detail === "Task request failed")) {
+                    throw new ModelExecutionError(error.code, `Grok 视频提交失败，请联系管理员检查 ${call.model} 的分组、xAI 任务渠道及上游状态。`);
+                }
+                throw error;
             } finally {
                 for (const url of temporaryUrls.keys()) URL.revokeObjectURL(url);
             }
@@ -91,7 +102,26 @@ export function createBrowserModels(): ModelAdapter {
         async queryVideoTask({ call, taskId }, options) {
             if (isHostedCanvas) assertCallScript(useCallScriptStore.getState(), call, "video");
             const state = await executeModel({ ...browserRun(call, options), action: "video-query", taskId }, createBrowserScriptHost(options?.signal));
-            return state.status === "failed" ? { status: "failed", error: state.message ?? modelErrorMessages.MODEL_TASK_FAILED } : state;
+            if (state.status === "failed") return { status: "failed", error: state.message ?? modelErrorMessages.MODEL_TASK_FAILED };
+            if (state.status !== "completed" || !state.result.url || !isHostedGrokVideo(call.scriptId)) return state;
+
+            // 脚本确认成片通过审核后，按当前账号和公开任务号下载，避免保存临时跨域链接。
+            try {
+                const response = await fetchHostedModel(`/v1/videos/${encodeURIComponent(taskId)}/content`, { signal: options?.signal });
+                if (!response.ok) {
+                    await response.body?.cancel();
+                    throw new ModelExecutionError("MODEL_RESULT_MISSING", `视频下载失败（HTTP ${response.status}），请稍后查询原任务。`);
+                }
+                const blob = await response.blob();
+                if (!blob.size || !(blob.type.startsWith("video/") || blob.type === "application/octet-stream")) {
+                    throw new ModelExecutionError("MODEL_RESULT_MISSING");
+                }
+                return { status: "completed", result: { blob } };
+            } catch (error) {
+                options?.signal?.throwIfAborted();
+                if (error instanceof ModelExecutionError) throw error;
+                throw new ModelExecutionError("MODEL_NETWORK", "视频下载中断，请稍后查询原任务。");
+            }
         },
     });
 }
