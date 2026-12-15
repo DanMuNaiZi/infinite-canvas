@@ -6,11 +6,35 @@ import { createBrowserScriptHost } from "../model-plugin";
 import type { ModelAdapter, ModelRequestOptions } from "./types";
 import { observeModels } from "./observe";
 import { ModelExecutionError, modelErrorMessages, type ModelMediaInput } from "@infinite-canvas/shared/model-http";
-import { imageToDataUrl } from "@workbench/services/image-storage";
+import { blobToDataUrl, imageToDataUrl, readImageBlob } from "@workbench/services/image-storage";
 import { readMediaBlob } from "@workbench/services/file-storage";
 import { fetchHostedModel, isHostedCanvas } from "@workbench/lib/hosted-session";
 
-type ModelReference = { kind: "image"; media: ModelMediaInput } | { kind: "media"; media: ModelMediaInput; temporaryUrls: Map<string, Blob> };
+type ModelReference = { kind: "image"; media: ModelMediaInput; grokVideo?: boolean } | { kind: "media"; media: ModelMediaInput; temporaryUrls: Map<string, Blob> };
+
+// Grok 视频将参考图内联到 JSON。只替换发送给模型的副本，保留原尺寸和透明像素。
+async function grokVideoImage(blob: Blob, signal?: AbortSignal) {
+    if (blob.type !== "image/png") return blob;
+    const bitmap = await createImageBitmap(blob);
+    const canvas = document.createElement("canvas");
+    try {
+        signal?.throwIfAborted();
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const context = canvas.getContext("2d");
+        if (!context) return blob;
+        context.drawImage(bitmap, 0, 0);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        for (let alpha = 3; alpha < pixels.length; alpha += 4) {
+            if (pixels[alpha] !== 255) return blob;
+        }
+        const jpeg = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.86));
+        return jpeg && jpeg.size > 0 && jpeg.size < blob.size ? jpeg : blob;
+    } finally {
+        bitmap.close();
+        canvas.width = 0;
+    }
+}
 
 async function readReferences(references: ModelReference[], signal?: AbortSignal) {
     signal?.throwIfAborted();
@@ -18,7 +42,13 @@ async function readReferences(references: ModelReference[], signal?: AbortSignal
         signal?.throwIfAborted();
         const { media } = reference;
         let url = media.url;
-        if (media.storageKey) {
+        const localImage = media.storageKey || url?.startsWith("data:image/png") || url?.startsWith("blob:");
+        if (reference.kind === "image" && reference.grokVideo && localImage) {
+            const original = await readImageBlob(media.storageKey, url, { signal });
+            const image = await grokVideoImage(original, signal).catch(() => original);
+            signal?.throwIfAborted();
+            url = await blobToDataUrl(image);
+        } else if (media.storageKey) {
             if (reference.kind === "image") url = await imageToDataUrl(media, { signal });
             else {
                 const blob = await readMediaBlob(media.storageKey, media.url, { signal });
@@ -77,8 +107,9 @@ export function createBrowserModels(): ModelAdapter {
             const temporaryUrls = new Map<string, Blob>();
             try {
                 const submission = await executeModel({ ...browserRun(call, options), ...request, action: "video", inputs: async (signal) => {
+                    const grokVideo = isHostedCanvas && call.scriptId === "grok-video-generations";
                     const sources = await readReferences([
-                        ...images.map((media) => ({ media, kind: "image" as const })),
+                        ...images.map((media) => ({ media, kind: "image" as const, grokVideo })),
                         ...(videos?.map((media) => ({ media, kind: "media" as const, temporaryUrls })) ?? []),
                         ...(audios?.map((media) => ({ media, kind: "media" as const, temporaryUrls })) ?? []),
                     ], signal);
