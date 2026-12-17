@@ -26,6 +26,65 @@ container_id() { docker inspect --format '{{.Id}}' "$1"; }
 image_id() { docker inspect --format '{{.Image}}' "$1"; }
 running() { [[ $(docker inspect --format '{{.State.Running}}' "$1" 2>/dev/null) == true ]]; }
 
+canvas_internal_secret_valid() {
+    docker inspect --format '{{json .Config.Env}}' new-api |
+        python3 -c '
+import json, sys
+
+try:
+    environment = json.load(sys.stdin)
+    values = [item.split("=", 1)[1] for item in environment if item.startswith("CANVAS_INTERNAL_SECRET=")]
+    secret = values[0]
+    valid = len(values) == 1 and len(secret.encode("utf-8")) >= 32 and not any(char in secret for char in "\r\n\x00")
+except (IndexError, TypeError, UnicodeEncodeError, json.JSONDecodeError):
+    valid = False
+sys.exit(0 if valid else 1)'
+}
+
+write_canvas_internal_env() {
+    local destination=$1
+    docker inspect --format '{{json .Config.Env}}' new-api |
+        python3 -c '
+import json, os, sys
+
+destination = sys.argv[1]
+try:
+    environment = json.load(sys.stdin)
+    values = [item.split("=", 1)[1] for item in environment if item.startswith("CANVAS_INTERNAL_SECRET=")]
+    secret = values[0]
+    valid = len(values) == 1 and len(secret.encode("utf-8")) >= 32 and not any(char in secret for char in "\r\n\x00")
+except (IndexError, TypeError, UnicodeEncodeError, json.JSONDecodeError):
+    valid = False
+if not valid:
+    sys.exit(1)
+descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+    file.write("CANVAS_INTERNAL_SECRET=" + secret + "\n")
+os.chmod(destination, 0o600)' "$destination" ||
+        die '无法从运行中的 new-api 安全保存 CANVAS_INTERNAL_SECRET。'
+}
+
+canvas_internal_env_matches_gateway() {
+    local source=$1
+    docker inspect --format '{{json .Config.Env}}' new-api |
+        python3 -c '
+import hmac, json, os, stat, sys
+
+try:
+    environment = json.load(sys.stdin)
+    values = [item.split("=", 1)[1] for item in environment if item.startswith("CANVAS_INTERNAL_SECRET=")]
+    current = values[0]
+    file_stat = os.stat(sys.argv[1], follow_symlinks=False)
+    if not stat.S_ISREG(file_stat.st_mode) or stat.S_IMODE(file_stat.st_mode) != 0o600:
+        raise OSError("invalid secret file permissions")
+    saved_line = open(sys.argv[1], encoding="utf-8").read().rstrip("\n")
+    saved = saved_line.removeprefix("CANVAS_INTERNAL_SECRET=")
+    matches = len(values) == 1 and hmac.compare_digest(current, saved)
+except (IndexError, OSError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+    matches = False
+sys.exit(0 if matches else 1)' "$source"
+}
+
 if [[ $MODE == --help || $MODE == -h ]]; then
     say '用法'
     say '  bash deploy.sh --dry-run [发布包目录]'
@@ -245,6 +304,8 @@ read_state() {
 
 preflight() {
     running new-api || die '容器 new-api 当前没有运行。'
+    canvas_internal_secret_valid ||
+        die '运行中的 new-api 未配置有效的 CANVAS_INTERNAL_SECRET（至少 32 字节）。请先在 New API 容器配置该密钥，再重新运行预检。'
     discover_compose
     [[ $( "${compose[@]}" ps -q "$service" ) == "$(container_id new-api)" ]] || die 'Compose 服务与运行中的 new-api 容器不一致。'
     rendered_hash=$(compose_hash)
@@ -310,6 +371,10 @@ if [[ $MODE == rollback || $MODE == reapply ]]; then
         exit
     fi
     [[ -f $run_dir/install.complete ]] || die '安装未完成，请先执行 rollback。'
+    [[ -f $run_dir/canvas-internal.env && ! -L $run_dir/canvas-internal.env ]] ||
+        die '此部署记录缺少共享画板内部密钥文件，请回滚后重新安装。'
+    canvas_internal_env_matches_gateway "$run_dir/canvas-internal.env" ||
+        die '运行中的 new-api 与本次安装保存的画布内部密钥不同，请按 SETUP.md 核对后重新安装。'
     cmp -s -- "$CONF" "$run_dir/nginx.installed.conf" || die '8443 配置存在后续修改，请先人工核对。'
     [[ $(docker image inspect --format '{{.Id}}' "$GATEWAY_IMAGE") == "$target_image" ]] || die '安装镜像的标签已指向其他镜像，请先核对。'
     if [[ $(image_id new-api) != "$target_image" ]]; then
@@ -344,8 +409,6 @@ docker inspect --format '{{json .NetworkSettings.Networks}}' new-api > "$run_dir
 cp -a -- "$CONF" "$run_dir/nginx.before.conf"
 install -m 0644 -- "$SCRIPT_DIR/nginx-8443.conf" "$run_dir/nginx.installed.conf"
 docker image tag "$original_id" "$base_tag"
-printf 'services:\n  "%s":\n    image: "%s"\n    environment:\n      CANVAS_ORIGIN: "%s"\n' "$service" "$GATEWAY_IMAGE" "$ORIGIN" > "$run_dir/gateway.override.yaml"
-printf 'services:\n  "%s":\n    image: "%s"\n' "$service" "$base_tag" > "$run_dir/gateway.rollback.yaml"
 docker build --pull=false --network=none --build-arg "NEWAPI_BASE=$base_tag" -t "$GATEWAY_IMAGE" "$RELEASE_DIR/gateway"
 if [[ -r $RELEASE_DIR/runtime/Dockerfile ]]; then
     docker build --pull=false --network=none --build-arg "NEWAPI_BASE=$base_tag" -t "$CANVAS_IMAGE" "$RELEASE_DIR/runtime"
@@ -360,6 +423,9 @@ printf '%s\n' "$target_image" > "$run_dir/gateway.image.id"
 ensure_compose_matches "$rendered_hash"
 [[ $(container_id new-api) == "$original_container" ]] && cmp -s -- "$CONF" "$run_dir/nginx.before.conf" ||
     die '构建期间原网关或 Nginx 配置发生变化。'
+write_canvas_internal_env "$run_dir/canvas-internal.env"
+printf 'services:\n  "%s":\n    image: "%s"\n    env_file:\n      - "%s"\n    environment:\n      CANVAS_ORIGIN: "%s"\n' "$service" "$GATEWAY_IMAGE" "$run_dir/canvas-internal.env" "$ORIGIN" > "$run_dir/gateway.override.yaml"
+printf 'services:\n  "%s":\n    image: "%s"\n    env_file:\n      - "%s"\n' "$service" "$base_tag" "$run_dir/canvas-internal.env" > "$run_dir/gateway.rollback.yaml"
 
 install_failed() {
     local status=$?
@@ -382,6 +448,7 @@ trap 'exit 143' TERM
 
 docker volume create "$VOLUME" >/dev/null
 docker create --name "$canvas_name" --restart unless-stopped --network "$NETWORK" \
+    --env-file "$run_dir/canvas-internal.env" \
     -p 127.0.0.1:13005:3000 --mount "type=volume,source=$VOLUME,target=/var/lib/canvas" \
     -e CANVAS_DATA_DIR=/var/lib/canvas -e CANVAS_NEW_API_URL=http://new-api:3000 -e "CANVAS_ORIGIN=$ORIGIN" \
     -e "CANVAS_DASHBOARD_ORIGIN=$SITE" -e CANVAS_WEB_ROOT=/app/apps/web/dist -e PORT=3000 "$CANVAS_IMAGE" > "$run_dir/canvas.id"

@@ -2,6 +2,8 @@
 
 主站使用 `https://aaawinn.xyz`。同一个域名的 `8443` 由 Nginx 完整转发到本机 `127.0.0.1:13005` 上的账户画布，包括 `/api/` 和 `/v1/`。画布经 Docker 网络 `newapi-canvas` 访问 `http://new-api:3000`。原静态画布仍可通过原先监听的 `3005` 访问。网关重建期间主站会有短暂停机。发布包中的 Linux 网关程序面向 `x86_64`，二进制基于 New API 的 `68344f62a` 构建并包含画布账户接入改动。
 
+共享画板需要 New API 与画布容器配置相同的 `CANVAS_INTERNAL_SECRET`，值至少 32 字节。自动安装会从正在运行的 `new-api` 容器 `Config.Env` 读取该值，保存在 `/var/lib/newapi-canvas` 下权限为 `0600` 的 env 文件中，并通过该文件配置重建后的网关和新画布容器。值不会输出到终端或写入镜像。缺少有效密钥时，`--dry-run` 会明确停止并提示先配置 New API。
+
 ## 下载后首次安装
 
 本机使用 `mysql:3306/new-api` 且日志共用主库时，可在发布包根目录执行 `bash deploy/install-site.sh`。它先预检，导出数据库，在压缩校验成功后安装。安装会短暂重启主站网关。
@@ -85,6 +87,8 @@ bash deploy/deploy.sh rollback
 ## 手动接入
 
 适用于 `docker run`、systemd 等原部署方式，也可用于不符合自动安装条件的 Compose。以下命令在 Ubuntu root Shell 和发布包根目录执行。先确认原网关运行并备份数据库，保留原启动脚本、环境文件和镜像。监控系统自动重建容器时，在切换期间暂停其重建动作。
+
+手动接入时，先确保 `new-api` 的 `Config.Env` 中已有至少 32 字节的 `CANVAS_INTERNAL_SECRET`，再让画布容器通过 root 私有 env 文件加载同一个值。New API 与画布的值必须完全一致。
 
 ### 准备镜像和画布
 

@@ -108,6 +108,7 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     };
     const first = await open();
     const { call } = first;
+    assert.equal((await call("/api/canvas/boards", "alice")).status, 404, "board routes stay disabled without the internal secret");
     busy = true;
     const limited = await call("/api/hosted/me", "alice");
     assert.equal(limited.status, 429);
