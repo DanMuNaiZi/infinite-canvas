@@ -6,7 +6,7 @@ import { createBrowserScriptHost } from "../model-plugin";
 import type { ModelAdapter, ModelRequestOptions } from "./types";
 import { observeModels } from "./observe";
 import { ModelExecutionError, modelErrorMessages, type ModelMediaInput } from "@infinite-canvas/shared/model-http";
-import { blobToDataUrl, imageToDataUrl, readImageBlob } from "@workbench/services/image-storage";
+import { blobToDataUrl, hostedGalleryPath, imageToDataUrl, readImageBlob } from "@workbench/services/image-storage";
 import { readMediaBlob } from "@workbench/services/file-storage";
 import { fetchHostedModel, isHostedCanvas, isHostedGrokVideo } from "@workbench/lib/hosted-session";
 
@@ -42,13 +42,13 @@ async function readReferences(references: ModelReference[], signal?: AbortSignal
         signal?.throwIfAborted();
         const { media } = reference;
         let url = media.url;
-        const localImage = media.storageKey || url?.startsWith("data:image/png") || url?.startsWith("blob:");
+        const localImage = media.storageKey || url?.startsWith("data:image/png") || url?.startsWith("blob:") || !!url && !!hostedGalleryPath(url);
         if (reference.kind === "image" && reference.grokVideo && localImage) {
             const original = await readImageBlob(media.storageKey, url, { signal });
             const image = await grokVideoImage(original, signal).catch(() => original);
             signal?.throwIfAborted();
             url = await blobToDataUrl(image);
-        } else if (media.storageKey) {
+        } else if (media.storageKey || url && hostedGalleryPath(url)) {
             if (reference.kind === "image") url = await imageToDataUrl(media, { signal });
             else {
                 const blob = await readMediaBlob(media.storageKey, media.url, { signal });
@@ -87,7 +87,7 @@ export function createBrowserModels(): ModelAdapter {
         async generateImages({ call, images, ...request }, options) {
             return executeModel({ ...browserRun(call, options), ...request, action: "image", inputs: async (signal) => ({
                 images: await readReferences(images.map((media) => ({ media, kind: "image" as const })), signal),
-            }) }, createBrowserScriptHost(options?.signal, options?.target, "image"));
+            }) }, createBrowserScriptHost(options?.signal, options?.target, "image", options?.imageBatch));
         },
         async generateText({ call, messages }, { signal, onEvent }) {
             return executeModel({ ...browserRun(call, { signal }), action: "text", onDelta: (text) => onEvent({ type: "text", text }), inputs: async (signal) => {

@@ -4,7 +4,7 @@ import { getPluginErrorMessage, PluginError } from "@infinite-canvas/shared/plug
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import type { DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Group, LoaderCircle, Video } from "lucide-react";
+import { FoldHorizontal, Group, LoaderCircle, UnfoldHorizontal, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 
 import { useConfigStore } from "@workbench/stores/use-config-store";
@@ -32,7 +32,7 @@ import { useCanvasStore, type CanvasProject } from "@workbench/stores/canvas/use
 import { useCanvasProjectActions } from "@workbench/hooks/use-canvas-project-actions";
 import { CanvasSession } from "@workbench/lib/canvas/canvas-session";
 import { canvasApply, canvasUndo, canvasRedo, canvasSelect, canvasViewport, canvasFocusNode, canvasDeleteNodes, canvasGroupNodes, canvasUngroupNodes, commands, nodePreviewImage, canvasImportMedia, canvasInsertAsset } from "@infinite-canvas/plugin-sdk/builtin";
-import type { CanvasAssetInput, CommandContext, PluginCommand } from "@infinite-canvas/plugin-sdk";
+import type { CanvasAssetInput, CommandContext, PluginCommand, PluginMenuItem } from "@infinite-canvas/plugin-sdk";
 import { executeCommand } from "@workbench/lib/plugins/commands";
 import { registerChangedCanvasAssets } from "@workbench/lib/canvas/register-canvas-asset";
 import { builtinPlugin, pluginRegistry, workspaceBinding } from "@workbench/lib/plugins/registry";
@@ -110,6 +110,18 @@ export default function CanvasPage() {
     const exists = useCanvasStore((state) => state.projects.some((project) => project.id === projectId));
     const { deleteProjects } = useCanvasProjectActions(`canvas-deletion:${projectId}`);
     const [opened, setOpened] = useState<{ project: CanvasProject; session: CanvasSession; reloadVersion: number } | null>(null);
+    const [expandedGroups, setExpandedGroups] = useState(new Map<string, Set<string>>());
+    const expandedBatchNodeIds = expandedGroups.get(projectId) ?? new Set<string>();
+    const setExpandedBatchNodeIds = useCallback((update: SetStateAction<Set<string>>) => {
+        setExpandedGroups((current) => {
+            const ids = current.get(projectId) ?? new Set<string>();
+            const next = typeof update === "function" ? update(ids) : update;
+            if (next === ids && current.has(projectId)) return current;
+            const groups = new Map(current);
+            groups.set(projectId, next);
+            return groups;
+        });
+    }, [projectId]);
     useEffect(() => {
         if (!hydrated || deletionStatus) return;
         const project = useCanvasStore.getState().openProject(projectId);
@@ -147,10 +159,21 @@ export default function CanvasPage() {
         </main>
     );
     if (!exists || !opened || opened.project.id !== projectId || opened.reloadVersion !== reloadVersion || opened.session.signal.aborted) return <CanvasRefreshShell />;
-    return <InfiniteCanvasPage key={`${projectId}:${reloadVersion}`} project={opened.project} session={opened.session} />;
+    return <InfiniteCanvasPage
+        key={`${projectId}:${reloadVersion}`}
+        project={opened.project}
+        session={opened.session}
+        expandedBatchNodeIds={expandedBatchNodeIds}
+        setExpandedBatchNodeIds={setExpandedBatchNodeIds}
+    />;
 }
 
-function InfiniteCanvasPage({ project, session }: { project: CanvasProject; session: CanvasSession }) {
+function InfiniteCanvasPage({ project, session, expandedBatchNodeIds, setExpandedBatchNodeIds }: {
+    project: CanvasProject;
+    session: CanvasSession;
+    expandedBatchNodeIds: Set<string>;
+    setExpandedBatchNodeIds: (update: SetStateAction<Set<string>>) => void;
+}) {
     const shared = hostedBoardScope() === project.id;
     const { role } = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
     const readOnly = shared && role === "viewer";
@@ -230,7 +253,48 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     const clearConfirmation = useCanvasClearConfirmation(session);
     const [imagePreview, setImagePreview] = useState<ImagePreviewRecord | null>(null);
     const imagePreviewRef = useRef<ImagePreviewRecord | null>(null);
-    const [expandedBatchNodeIds, setExpandedBatchNodeIds] = useState<Set<string>>(new Set());
+    const imageGroupIds = useMemo(() => nodes
+        .filter((node) => node.type === CanvasNodeType.Image && (node.metadata?.images?.length ?? 0) > 1)
+        .map((node) => node.id), [nodes]);
+    const setImageGroupsExpanded = useCallback((expanded: boolean) => {
+        session.signal.throwIfAborted();
+        setExpandedBatchNodeIds((current) => {
+            const next = new Set(current);
+            for (const id of imageGroupIds) {
+                if (expanded) {
+                    next.add(id);
+                } else {
+                    next.delete(id);
+                }
+            }
+            return next;
+        });
+    }, [imageGroupIds, session, setExpandedBatchNodeIds]);
+    const expandedImageGroupCount = imageGroupIds.filter((id) => expandedBatchNodeIds.has(id)).length;
+    const imageGroupActions: PluginMenuItem[] = [
+        {
+            id: "builtin:image-groups:expand",
+            type: "action",
+            title: "全部展开",
+            tooltip: "展开全部图片组",
+            icon: <UnfoldHorizontal />,
+            showLabel: true,
+            hidden: !imageGroupIds.length,
+            disabled: expandedImageGroupCount === imageGroupIds.length,
+            run: () => setImageGroupsExpanded(true),
+        },
+        {
+            id: "builtin:image-groups:collapse",
+            type: "action",
+            title: "全部收起",
+            tooltip: "收起全部图片组",
+            icon: <FoldHorizontal />,
+            showLabel: true,
+            hidden: !imageGroupIds.length,
+            disabled: expandedImageGroupCount === 0,
+            run: () => setImageGroupsExpanded(false),
+        },
+    ];
     const [isNodeDragging, setIsNodeDragging] = useState(false);
     const [isNodeResizing, setIsNodeResizing] = useState(false);
     const [dropTargetGroupId, setDropTargetGroupId] = useState<string | null>(null);
@@ -490,8 +554,8 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     }, [nodes, size.height, size.width, viewport.k, viewport.x, viewport.y]);
 
     const visibleNodes = useMemo(
-        () => nodes.filter((node) => node.position.x + node.width > viewBounds.left && node.position.x < viewBounds.right && node.position.y + node.height > viewBounds.top && node.position.y < viewBounds.bottom),
-        [nodes, viewBounds],
+        () => nodes.filter((node) => expandedBatchNodeIds.has(node.id) || (node.position.x + node.width > viewBounds.left && node.position.x < viewBounds.right && node.position.y + node.height > viewBounds.top && node.position.y < viewBounds.bottom)),
+        [expandedBatchNodeIds, nodes, viewBounds],
     );
 
     const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
@@ -1123,7 +1187,11 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
         <main className="isolate flex h-full min-h-0 overflow-hidden" style={{ background: theme.canvas.background, color: theme.node.text }}>
             {view && !readOnly ? <CanvasSidePanel view={view} /> : null}
             <section className="relative min-w-0 flex-1 overflow-hidden">
-                {shared && <SharedBoardActions project={currentProject ?? project} role={role} />}
+                {shared && <SharedBoardActions
+                    project={currentProject ?? project}
+                    role={role}
+                    imageGroups={{ total: imageGroupIds.length, expanded: expandedImageGroupCount, setExpanded: setImageGroupsExpanded }}
+                />}
                 {view && !readOnly ? <CanvasChrome session={session} view={view} /> : null}
 
                 <InfiniteCanvas
@@ -1246,7 +1314,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 
                 {!readOnly && fullscreenNode && renderPluginPanel(fullscreenNode)}
                 {!readOnly && <PluginPanels />}
-                {view && !readOnly ? <CanvasToolbar session={session} view={view} /> : null}
+                {view && !readOnly ? <CanvasToolbar session={session} view={view} imageGroupActions={imageGroupActions} /> : null}
 
                 {isMiniMapOpen ? <Minimap nodes={nodes} viewport={viewport} viewportSize={size} onViewportChange={setViewport} /> : null}
 
@@ -1304,7 +1372,11 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 }
 
 
-function SharedBoardActions({ project, role }: { project: CanvasProject; role?: SharedBoard["role"] }) {
+function SharedBoardActions({ project, role, imageGroups }: {
+    project: CanvasProject;
+    role?: SharedBoard["role"];
+    imageGroups: { total: number; expanded: number; setExpanded: (expanded: boolean) => void };
+}) {
     const [view, setView] = useState<"management" | "usage" | "contents" | "conflict" | null>(null);
     useBoardGenerationHistory(project.id);
     const status = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
@@ -1334,6 +1406,14 @@ function SharedBoardActions({ project, role }: { project: CanvasProject; role?: 
             {role === "viewer" && <span className="max-w-60 truncate text-sm">{project.title}</span>}
             {conflict && <Button size="sm" variant="outline" onClick={() => { setView("conflict"); setError(""); }}>处理保存冲突</Button>}
             {role && <span className="text-xs text-muted-foreground">{boardRoleLabels[role]}</span>}
+            {role === "viewer" && imageGroups.total > 0 && <>
+                <Button size="sm" variant="ghost" title="展开全部图片组" disabled={imageGroups.expanded === imageGroups.total} onClick={() => imageGroups.setExpanded(true)}>
+                    <UnfoldHorizontal className="size-4" />全部展开
+                </Button>
+                <Button size="sm" variant="ghost" title="收起全部图片组" disabled={imageGroups.expanded === 0} onClick={() => imageGroups.setExpanded(false)}>
+                    <FoldHorizontal className="size-4" />全部收起
+                </Button>
+            </>}
             <Button size="sm" variant="ghost" onClick={() => setView("contents")}>素材与对话</Button>
             <Button size="sm" variant="ghost" onClick={() => setView("usage")}>生图额度与历史</Button>
             {canManage && <Button size="sm" variant="ghost" onClick={() => setView("management")}>共享设置</Button>}

@@ -1,8 +1,10 @@
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
-import { mkdirSync, realpathSync } from "node:fs";
+import { constants, mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
+import { extname } from "node:path";
+import { open, readdir, readFile, realpath } from "node:fs/promises";
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { pipeline } from "node:stream/promises";
@@ -24,12 +26,30 @@ type HostedOptions = {
     additionalDashboardOrigins?: string[];
     webRoot: string;
     imageRelayOrigin?: string;
+    galleryOrigin?: string;
+    galleryRoot?: string;
+    galleryPathPrefix?: string;
+    galleryReferenceTtlDays?: number;
     ingressSecret?: string;
     internalSecret?: string;
     dashboardEntry?: string;
 };
 
+type GalleryConfig = {
+    origin: string;
+    root: string;
+    pathPrefix: string;
+    dataRoot: string;
+    referenceTtlMs: number;
+};
+
+type ImageArchiveOptions = Partial<BoardImageArchiveOptions> & {
+    gallery?: GalleryConfig;
+    galleryPrefix?: string;
+};
+
 const storageRoute = /^\/api\/(?:archive|storage|storage-inspection|assets|workspace-config|channels)(?:\/|$)/;
+const galleryRoute = /^\/api\/gallery\/images\/.+/;
 const modelRoute = /^\/v1(?:beta)?\/.+/;
 const hostedChannelsSchema = channelsSchema.length(1).refine((channels) => channels[0]?.groups.length === 1);
 const channelWriteSchema = z.object({ channels: hostedChannelsSchema, clientId: z.string() });
@@ -79,7 +99,7 @@ function accountApp(storage: FsStorage, canvasOrigin: string) {
 
 // Archive inline raster results and remember HTTPS image links.
 // An already-paid response remains deliverable if archiving is unavailable.
-async function saveImageResponse(response: globalThis.Response, res: Response, storage: FsStorage, target?: [string, string, string]) {
+async function saveImageResponse(response: globalThis.Response, res: Response, storage: FsStorage, target?: [string, string, string], archive?: ImageArchiveOptions) {
     const reader = response.body!.getReader();
     const parts: Buffer[] = [];
     let size = 0;
@@ -101,7 +121,7 @@ async function saveImageResponse(response: globalThis.Response, res: Response, s
     }
     const original = Buffer.concat(parts, size);
     try {
-        const body = await archiveImageResult(JSON.parse(original.toString("utf8")), storage, target);
+        const body = await archiveImageResult(JSON.parse(original.toString("utf8")), storage, target, archive);
         if (!res.destroyed) res.json(body);
     } catch {
         console.warn("[canvas] Could not archive a generated image; returning the original model response.");
@@ -109,19 +129,178 @@ async function saveImageResponse(response: globalThis.Response, res: Response, s
     }
 }
 
+function validGalleryPath(value: string) {
+    if (!value || value.startsWith("/") || value.includes("\\") || value.split("/").some((part) => !part || part === "." || part === ".." || /[\x00-\x1f\x7f]/.test(part))) return undefined;
+    return value;
+}
+
+function galleryPathFromUrl(value: string, gallery?: GalleryConfig) {
+    if (!gallery) return undefined;
+    let url: URL;
+    try { url = new URL(value); } catch { return undefined; }
+    if (url.origin !== gallery.origin || url.search || url.hash || !url.pathname.startsWith(gallery.pathPrefix)) return undefined;
+    try { return validGalleryPath(decodeURIComponent(url.pathname.slice(gallery.pathPrefix.length))); }
+    catch { return undefined; }
+}
+
+function galleryProxyUrl(galleryPath: string, prefix: string) {
+    return prefix + galleryPath.split("/").map(encodeURIComponent).join("/");
+}
+
+function galleryMime(filePath: string) {
+    switch (extname(filePath).toLowerCase()) {
+        case ".png": return "image/png";
+        case ".jpg":
+        case ".jpeg": return "image/jpeg";
+        case ".webp": return "image/webp";
+        case ".gif": return "image/gif";
+        case ".avif": return "image/avif";
+        default: return "application/octet-stream";
+    }
+}
+
+async function sendGalleryAsset(res: Response, gallery: GalleryConfig, rawPath: string) {
+    let relative: string | undefined;
+    try { relative = validGalleryPath(decodeURIComponent(rawPath)); } catch { return void res.sendStatus(400); }
+    if (!relative) return void res.sendStatus(400);
+    const filePath = path.resolve(gallery.root, relative);
+    if (filePath !== gallery.root && !filePath.startsWith(gallery.root + path.sep)) return void res.sendStatus(404);
+    let handle: import("node:fs/promises").FileHandle;
+    let resolvedPath: string;
+    try { resolvedPath = await realpath(filePath); }
+    catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        return void res.sendStatus(code === "ENOENT" ? 404 : 403);
+    }
+    if (resolvedPath !== gallery.root && !resolvedPath.startsWith(gallery.root + path.sep)) return void res.sendStatus(404);
+    try { handle = await open(resolvedPath, constants.O_RDONLY | constants.O_NOFOLLOW); }
+    catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        return void res.sendStatus(code === "ENOENT" ? 404 : 403);
+    }
+    try {
+        res.set({ "Content-Type": galleryMime(filePath), "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" });
+        await pipeline(handle.createReadStream({ autoClose: false }), res);
+    } finally { await handle.close().catch(() => undefined); }
+}
+
+function galleryPathFromStoredUrl(value: string, gallery: GalleryConfig) {
+    const internal = /^(?:\/api\/gallery\/images|\/api\/canvas\/boards\/[\w-]{1,128}\/gallery\/images)\/(.+)$/.exec(value);
+    if (internal) {
+        try { return validGalleryPath(decodeURIComponent(internal[1])); }
+        catch { return undefined; }
+    }
+    return galleryPathFromUrl(value, gallery);
+}
+
+function collectGalleryPaths(value: unknown, gallery: GalleryConfig, paths: Set<string>, key?: string) {
+    if (typeof value === "string") {
+        if (key === "galleryPath" || key === "path") {
+            const normalized = validGalleryPath(value);
+            if (normalized) paths.add(normalized);
+        } else if (key === "sourceUrl" || key === "content" || key === "dataUrl" || key === "coverUrl" || key === "url") {
+            const normalized = galleryPathFromStoredUrl(value, gallery);
+            if (normalized) paths.add(normalized);
+        }
+        return;
+    }
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+        for (const item of value) collectGalleryPaths(item, gallery, paths);
+        return;
+    }
+    for (const [childKey, child] of Object.entries(value)) collectGalleryPaths(child, gallery, paths, childKey);
+}
+
+async function accountReferencesGalleryPath(storage: FsStorage, gallery: GalleryConfig, galleryPath: string) {
+    const paths = new Set<string>();
+    const library = await storage.read("library", "state");
+    collectGalleryPaths(library?.value, gallery, paths);
+    for (const record of await storage.list("projects")) collectGalleryPaths(record.value, gallery, paths);
+    return paths.has(galleryPath);
+}
+
+async function collectProjectGalleryReferences(projectsDir: string, gallery: GalleryConfig, cutoff: number, references: Set<string>) {
+    const entries = await readdir(projectsDir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+    });
+    await Promise.all(entries.filter((entry) => entry.isFile() && !entry.isSymbolicLink() && entry.name.endsWith(".json")).map(async (entry) => {
+        let record: { updatedAt?: string; value?: unknown };
+        try { record = JSON.parse(await readFile(path.join(projectsDir, entry.name), "utf8")) as { updatedAt?: string; value?: unknown }; }
+        catch { return; }
+        const updatedAt = Date.parse(typeof record.value === "object" && record.value && "updatedAt" in record.value
+            ? String((record.value as { updatedAt?: unknown }).updatedAt ?? "")
+            : String(record.updatedAt ?? ""));
+        if (!Number.isFinite(updatedAt) || updatedAt < cutoff || !record.value) return;
+        collectGalleryPaths(record.value, gallery, references);
+    }));
+}
+
+async function collectLibraryGalleryReferences(libraryFile: string, gallery: GalleryConfig, cutoff: number, references: Set<string>) {
+    let record: { updatedAt?: string; value?: unknown };
+    try { record = JSON.parse(await readFile(libraryFile, "utf8")) as { updatedAt?: string; value?: unknown }; }
+    catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+        return;
+    }
+    const updatedAt = Date.parse(String(record.updatedAt ?? ""));
+    if (Number.isFinite(updatedAt) && updatedAt >= cutoff && record.value) collectGalleryPaths(record.value, gallery, references);
+}
+
+async function galleryReferences(gallery: GalleryConfig) {
+    const references = new Set<string>();
+    const cutoff = Date.now() - gallery.referenceTtlMs;
+    for (const collection of ["users", "boards"]) {
+        const root = path.join(gallery.dataRoot, collection);
+        const entries = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === "ENOENT") return [];
+            throw error;
+        });
+        for (const entry of entries) {
+            if (!entry.isDirectory()) continue;
+            await collectProjectGalleryReferences(path.join(root, entry.name, "projects"), gallery, cutoff, references);
+            await collectLibraryGalleryReferences(path.join(root, entry.name, "library", "state.json"), gallery, cutoff, references);
+        }
+    }
+    return [...references];
+}
+
 async function archiveImageResult(body: unknown, storage: FsStorage, target?: [string, string, string],
-    archive?: BoardImageArchiveOptions) {
+    archive?: ImageArchiveOptions) {
     if (!body || typeof body !== "object") return body;
     const imageResponse = body as { data?: unknown; images?: unknown; results?: unknown };
     const data = imageResponse.data ?? imageResponse.images ?? imageResponse.results;
-    const assetKey = (index: number) => "generated-" + (archive ? archive.key + "-" + index : randomUUID());
+    const assetKey = (index: number) => "generated-" + (archive?.key ? archive.key + "-" + index : randomUUID());
     for (const [index, item] of (Array.isArray(data) ? data : [data]).entries()) {
         if (!item || typeof item !== "object") continue;
         const encoded = item.b64_json || [item.dataUrl, item.url].find((s) => typeof s === "string" && s.startsWith("data:image/"));
         if (typeof encoded !== "string" || !encoded) {
-            if (typeof item.url === "string" && /^https:\/\//i.test(item.url)) {
+            if (typeof item.url === "string" && /^https?:\/\//i.test(item.url)) {
                 const url = new URL(item.url);
                 if (url.username || url.password) continue;
+                const galleryPath = galleryPathFromUrl(url.href, archive?.gallery);
+                if (galleryPath) {
+                    const galleryPrefix = archive?.galleryPrefix ?? "/api/gallery/images/";
+                    const proxyUrl = galleryProxyUrl(galleryPath, galleryPrefix);
+                    const stamp = new Date().toISOString();
+                    await storage.editAssetLibrary({ remove: [], put: [{
+                        id: assetKey(index), kind: "image", title: "画布生成图片", source: "图库", coverUrl: proxyUrl,
+                        createdAt: stamp, updatedAt: stamp, metadata: { galleryPath, sourceUrl: url.href },
+                        data: { dataUrl: proxyUrl, bytes: 0, width: 0, height: 0, mimeType: "" },
+                    }] }, "canvas-generation");
+                    if (target) {
+                        const [projectId, nodeId, slotId] = target;
+                        const version = await storage.attachGeneratedImage(projectId, nodeId, {
+                            id: slotId, status: "success", content: proxyUrl, galleryPath, sourceUrl: url.href,
+                            naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "",
+                        }, archive?.nodeVersion);
+                        if (archive) archive.version = version;
+                        target = undefined;
+                    }
+                    item.url = proxyUrl;
+                    continue;
+                }
                 const stamp = new Date().toISOString();
                 await storage.editAssetLibrary({ remove: [], put: [{
                     id: assetKey(index), kind: "image", title: "画布生成图片", source: "生成", coverUrl: url.href,
@@ -130,7 +309,7 @@ async function archiveImageResult(body: unknown, storage: FsStorage, target?: [s
                 if (target) {
                     const [projectId, nodeId, slotId] = target;
                     const version = await storage.attachGeneratedImage(projectId, nodeId, {
-                        id: slotId, status: "success", content: url.href,
+                        id: slotId, status: "success", content: url.href, sourceUrl: url.href,
                         naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "",
                     }, archive?.nodeVersion);
                     if (archive) archive.version = version;
@@ -185,7 +364,7 @@ function imageTarget(req: Request): [string, string, string] | undefined {
 }
 
 async function relayModel(req: Request, res: Response, newApiOrigin: string, grant: string, ip: string, signal: AbortSignal,
-    image?: { storage: FsStorage; relayOrigin?: string; ingress?: string; target?: [string, string, string] }) {
+    image?: { storage: FsStorage; relayOrigin?: string; ingress?: string; target?: [string, string, string]; archive?: ImageArchiveOptions }) {
     if (!["GET", "HEAD", "POST", "DELETE", "PUT", "PATCH"].includes(req.method)) {
         return void res.sendStatus(405);
     }
@@ -228,7 +407,7 @@ async function relayModel(req: Request, res: Response, newApiOrigin: string, gra
     }
     if (!response.body) return void res.end();
     if (image && response.ok && response.headers.get("content-type")?.toLowerCase().includes("application/json")) {
-        return saveImageResponse(response, res, image.storage, image.target);
+        return saveImageResponse(response, res, image.storage, image.target, image.archive);
     }
     if (response.headers.get("content-type")?.includes("text/event-stream")) {
         res.set("X-Accel-Buffering", "no").flushHeaders();
@@ -250,6 +429,23 @@ export function createHostedCanvasApp(options: HostedOptions) {
     const webRoot = realpathSync(options.webRoot);
     mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
     const dataDir = realpathSync(options.dataDir);
+    const configuredGalleryOrigin = options.galleryOrigin?.trim();
+    const configuredGalleryRoot = options.galleryRoot?.trim();
+    if (Boolean(configuredGalleryOrigin) !== Boolean(configuredGalleryRoot)) {
+        throw new Error("Canvas gallery origin and root must be configured together.");
+    }
+    const gallery = configuredGalleryOrigin && configuredGalleryRoot ? (() => {
+        const pathPrefix = options.galleryPathPrefix?.trim() || "/images/";
+        if (!pathPrefix.startsWith("/") || !pathPrefix.endsWith("/") || pathPrefix.includes("..")) throw new Error("Canvas gallery path prefix is invalid.");
+        const root = realpathSync(configuredGalleryRoot);
+        const ttlDays = Number.isFinite(options.galleryReferenceTtlDays) && (options.galleryReferenceTtlDays ?? 0) > 0
+            ? options.galleryReferenceTtlDays! : 90;
+        return {
+            origin: httpOrigin(configuredGalleryOrigin), root, pathPrefix,
+            dataRoot: dataDir,
+            referenceTtlMs: ttlDays * 24 * 60 * 60 * 1000,
+        };
+    })() : undefined;
     const relativeDataDir = path.relative(webRoot, dataDir);
     if (!relativeDataDir || !path.isAbsolute(relativeDataDir) && relativeDataDir !== ".." && !relativeDataDir.startsWith(".." + path.sep)) {
         throw new Error("Canvas data directory must be outside the static web root.");
@@ -263,7 +459,20 @@ export function createHostedCanvasApp(options: HostedOptions) {
     const shutdown = new AbortController();
     if (options.internalSecret && Buffer.byteLength(options.internalSecret) < 32) throw new Error("Canvas internal secret must be at least 32 bytes.");
     const boards = options.internalSecret ? createHostedBoards({
-        dataDir, gatewayOrigin: newApiOrigin, internalSecret: options.internalSecret, shutdown: shutdown.signal, archiveImageResult,
+        dataDir, gatewayOrigin: newApiOrigin, internalSecret: options.internalSecret, shutdown: shutdown.signal,
+        archiveImageResult: async (result, storage, target, archive) => {
+            const enriched = { ...archive, gallery, galleryPrefix: archive.path.replace(/assets\/images\/$/, "gallery/images/") };
+            const archived = await archiveImageResult(result, storage, target, enriched);
+            archive.version = enriched.version;
+            return archived;
+        },
+        sendGalleryAsset: gallery ? async (res, storage, rawPath) => {
+            let relative: string;
+            try { relative = validGalleryPath(decodeURIComponent(rawPath)) ?? ""; }
+            catch { return void res.sendStatus(400); }
+            if (!relative || !await accountReferencesGalleryPath(storage, gallery, relative)) return void res.sendStatus(404);
+            return sendGalleryAsset(res, gallery, relative);
+        } : undefined,
     }) : undefined;
     let stopping: Promise<void> | undefined;
     let active = 0;
@@ -402,13 +611,34 @@ export function createHostedCanvasApp(options: HostedOptions) {
     });
     app.get("/api/hosted/config", (_req, res) => res.json({ canvasOrigin, dashboardOrigin, dashboardEntry: options.dashboardEntry }));
     app.get("/health", (_req, res) => res.status(shutdown.signal.aborted ? 503 : 200).json({ ok: !shutdown.signal.aborted }));
+    app.get("/api/gallery/references", async (req, res) => {
+        const secret = options.internalSecret;
+        const authorization = req.get("authorization") ?? "";
+        const headerSecret = req.get("x-canvas-internal-secret") ?? "";
+        const expected = Buffer.from(secret ?? "");
+        const matches = (value: string) => {
+            const actual = Buffer.from(value);
+            return expected.length > 0 && actual.length === expected.length && timingSafeEqual(actual, expected);
+        };
+        if (!secret || !matches(headerSecret) || !authorization.startsWith("Bearer ") || !matches(authorization.slice("Bearer ".length))) {
+            return void res.sendStatus(401);
+        }
+        if (!gallery) return void res.status(404).json({ references: [] });
+        try {
+            const references = await galleryReferences(gallery);
+            return void res.json({ references: references.map((path) => ({ path })) });
+        } catch {
+            return void res.status(503).json({ error: { code: "GALLERY_REFERENCES_UNAVAILABLE" } });
+        }
+    });
     app.use(async (req, res, next) => {
         const pathname = req.path;
         const model = modelRoute.test(pathname);
         const storage = storageRoute.test(pathname);
+        const galleryRequest = galleryRoute.test(pathname);
         const boardRequest = /^\/api\/canvas\/boards(?:\/|$)/.test(pathname);
         const identity = pathname === "/api/hosted/me" && req.method === "GET";
-        if (!identity && !storage && !model && !boardRequest) return next();
+        if (!identity && !storage && !galleryRequest && !model && !boardRequest) return next();
         if (boardRequest && !boards) return void res.sendStatus(404);
         if (shutdown.signal.aborted) return void res.sendStatus(503);
         const origin = req.get("origin");
@@ -456,7 +686,10 @@ export function createHostedCanvasApp(options: HostedOptions) {
                         const target = imageTarget(req);
                         const finish = target && await storage.trackPrivateImageGeneration(target);
                         try {
-                            await relayModel(req, res, newApiOrigin, grant, ip, shutdown.signal, { storage, relayOrigin: imageRelayOrigin, ingress: options.ingressSecret, target });
+                            await relayModel(req, res, newApiOrigin, grant, ip, shutdown.signal, {
+                                storage, relayOrigin: imageRelayOrigin, ingress: options.ingressSecret, target,
+                                archive: gallery ? { gallery, galleryPrefix: "/api/gallery/images/" } : undefined,
+                            });
                         } finally { finish?.(); }
                     } else await relayModel(req, res, newApiOrigin, grant, ip, signal);
                 }
@@ -467,6 +700,18 @@ export function createHostedCanvasApp(options: HostedOptions) {
                     else res.sendStatus(error instanceof URIError ? 400 : 502);
                 }
                 return;
+            }
+            if (galleryRequest) {
+                if (!gallery) return void res.sendStatus(404);
+                const prefix = "/api/gallery/images/";
+                let relative: string | undefined;
+                try { relative = validGalleryPath(decodeURIComponent(pathname.slice(prefix.length))); }
+                catch { return void res.sendStatus(400); }
+                if (!relative) return void res.sendStatus(400);
+                lease = await acquire(userId);
+                const account = await lease.account;
+                if (!await accountReferencesGalleryPath(account.storage, gallery, relative)) return void res.sendStatus(404);
+                return void sendGalleryAsset(res, gallery, relative);
             }
             lease = await acquire(userId);
             const account = await lease.account;

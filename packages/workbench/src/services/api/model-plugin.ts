@@ -7,7 +7,7 @@ import { useCallScriptStore } from "@workbench/stores/use-call-script-store";
 import { normalizeLocalProxyUrl, useConfigStore } from "@workbench/stores/use-config-store";
 import { fetchHostedModel, isHostedCanvas } from "@workbench/lib/hosted-session";
 import { hostedBoardScope } from "@workbench/lib/shared-boards";
-import { requestBoardImage } from "@workbench/lib/board-generation";
+import { requestBoardImage, type BoardImageBatch } from "@workbench/lib/board-generation";
 import type { ModelTaskTarget } from "@infinite-canvas/shared/model-http";
 
 import type { ModelCapability } from "@infinite-canvas/shared/models";
@@ -58,7 +58,7 @@ export async function runModelCall<T = unknown>(args: RunPluginArgs & { config: 
 }
 
 /** 浏览器读取素材、上传公开链接和识别本地代理的方式。 */
-export function createBrowserScriptHost(signal?: AbortSignal, target?: ModelTaskTarget, action?: "image"): ScriptHost {
+export function createBrowserScriptHost(signal?: AbortSignal, target?: ModelTaskTarget, action?: "image", imageBatch?: BoardImageBatch): ScriptHost {
     const toBlob = async (source: string | Blob) => {
         if (source instanceof Blob) return source;
         try {
@@ -82,7 +82,7 @@ export function createBrowserScriptHost(signal?: AbortSignal, target?: ModelTask
             if (board && action === "image") {
                 const project = import("@workbench/stores/canvas/use-canvas-store");
                 return project.then(({ useCanvasStore }) => useCanvasStore.getState().flush(board))
-                    .then(() => requestBoardImage(board, input, { ...init, headers }));
+                    .then(() => requestBoardImage(board, input, { ...init, headers }, imageBatch));
             }
             return fetchHostedModel(input, { ...init, headers });
         },

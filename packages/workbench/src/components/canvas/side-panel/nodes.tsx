@@ -39,7 +39,9 @@ export function CanvasNodesTab({ ctx, view }: ComponentProps<PluginCanvasSideTab
     const registryVersion = useNodeRegistryVersion((state) => state.version);
     const resources = useMemo(() => new Map(nodes.map((node) => [node.id, readNodeResource(node, "render", ctx.scope)])), [nodes, ctx.scope, registryVersion]);
     const [failedPreviews, setFailedPreviews] = useState<Record<string, string>>({});
-    useEffect(() => { for (const resource of resources.values()) if (resource?.kind === "image") void loadImagePreview(resource.storageKey); }, [resources]);
+    useEffect(() => {
+        for (const resource of resources.values()) if (resource?.kind === "image") void loadImagePreview(resource.storageKey, resource.url);
+    }, [resources]);
     const selectedNodeIds = new Set(snapshot.selection.nodeIds);
     useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const [keyword, setKeyword] = useState("");
@@ -147,7 +149,7 @@ export function CanvasNodesTab({ ctx, view }: ComponentProps<PluginCanvasSideTab
                 {filtered.map((node) => {
                     const Icon = NODE_TYPE_ICON[node.type] || FileText;
                     const resource = resources.get(node.id);
-                    const preview = resource?.kind === "image" ? previewUrlFor(resource.storageKey) : undefined;
+                    const preview = resource?.kind === "image" ? previewUrlFor(resource.storageKey, resource.url) : undefined;
                     const isChecked = checked.has(node.id);
                     const active = selectMode ? isChecked : selectedNodeIds.has(node.id);
                     return <button key={node.id} type="button" data-node-item onClick={() => (selectMode ? toggleChecked(node.id) : activateNode(node))} onMouseEnter={() => hoverNode(node.id)} onMouseLeave={(event) => {
@@ -167,7 +169,7 @@ export function CanvasNodesTab({ ctx, view }: ComponentProps<PluginCanvasSideTab
                     const Icon = NODE_TYPE_ICON[node.type] || FileText;
                     const resource = resources.get(node.id);
                     const isImage = resource?.kind === "image";
-                    const preview = isImage ? previewUrlFor(resource.storageKey) : undefined;
+                    const preview = isImage ? previewUrlFor(resource.storageKey, resource.url) : undefined;
                     const isChecked = checked.has(node.id);
                     const active = selectMode ? isChecked : selectedNodeIds.has(node.id);
                     return <div key={node.id} data-node-item className={cn("group relative flex items-center rounded-lg transition", depth && "ml-5", active ? "" : "hover:bg-black/5 dark:hover:bg-white/5")} style={active ? { background: theme.toolbar.activeBg } : undefined} onMouseEnter={() => hoverNode(node.id)} onMouseLeave={(event) => {

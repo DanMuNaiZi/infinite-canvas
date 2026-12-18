@@ -28,6 +28,7 @@ import { useConfigStore, useEffectiveConfig, type AiConfig } from "@workbench/st
 import { useAssetStore } from "@workbench/stores/use-asset-store";
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
 import { getBoardStatus, hostedBoardActor, hostedBoardScope } from "@workbench/lib/shared-boards";
+import { createBoardImageBatch } from "@workbench/lib/board-generation";
 import { getDataUrlByteSize } from "@workbench/lib/image-utils";
 import { fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
 import { audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@workbench/lib/canvas/canvas-node-factory";
@@ -452,6 +453,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     const generationMetadata = buildImageGenerationMetadata(generationType, generationConfig, count, referenceImages);
                     const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
                     const imageIds = Array.from({ length: count }, () => nanoid());
+                    const imageBatch = hostedBoardScope() === projectId ? createBoardImageBatch(projectId, rootId, imageIds) : undefined;
                     begin({
                         ...generationMetadata,
                         images: imageIds.map((id) => ({ id, status: NODE_STATUS_LOADING, content: "", naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "" })),
@@ -465,6 +467,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                         imageIds.map(async (imageId) => {
                             const slot = new AbortController();
                             const options = task.options(rootId, nodeId, controller.signal, imageId, slot);
+                            options.imageBatch = imageBatch;
                             const signal = options.signal!;
                             const check = () => {
                                 if (!session.getSnapshot().nodes.find((item) => item.id === rootId)?.metadata?.images?.some((image) => image.id === imageId)) slot.abort(new PluginError("PLUGIN_INACTIVE"));
@@ -479,7 +482,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                                     : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, options).then((items) => items[0]);
                                 const applied = await applyImageResult({ nodeId: rootId, signal, taskId: options.taskId }, image.dataUrl, (prev, uploaded) => {
                                     const imageSize = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
-                                    const item: CanvasNodeImage = { id: imageId, status: NODE_STATUS_SUCCESS, content: uploaded.url ?? "", storageKey: uploaded.storageKey, naturalWidth: uploaded.width, naturalHeight: uploaded.height, bytes: uploaded.bytes, mimeType: uploaded.mimeType };
+                                    const item: CanvasNodeImage = { id: imageId, status: NODE_STATUS_SUCCESS, content: uploaded.url ?? "", galleryPath: uploaded.galleryPath, sourceUrl: uploaded.sourceUrl, storageKey: uploaded.storageKey, naturalWidth: uploaded.width, naturalHeight: uploaded.height, bytes: uploaded.bytes, mimeType: uploaded.mimeType };
                                     return prev.map((node) => {
                                         if (node.id !== rootId || !node.metadata?.images?.some((image) => image.id === imageId)) return node;
                                         const images = node.metadata?.images?.map((image) => (image.id === imageId ? item : image)) || [];
@@ -492,6 +495,8 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                                             metadata: {
                                                 ...node.metadata,
                                                 content: item.content,
+                                                galleryPath: item.galleryPath,
+                                                sourceUrl: item.sourceUrl,
                                                 storageKey: item.storageKey,
                                                 naturalWidth: item.naturalWidth,
                                                 naturalHeight: item.naturalHeight,
@@ -770,6 +775,8 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                         id: retrySlotId,
                         status: NODE_STATUS_SUCCESS,
                         content: uploadedImage.url ?? "",
+                        galleryPath: uploadedImage.galleryPath,
+                        sourceUrl: uploadedImage.sourceUrl,
                         storageKey: uploadedImage.storageKey,
                         naturalWidth: uploadedImage.width,
                         naturalHeight: uploadedImage.height,

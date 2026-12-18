@@ -23,6 +23,10 @@ const hosted = createHostedCanvasApp({
     ingressSecret: process.env.CANVAS_INGRESS_SECRET,
     internalSecret: process.env.CANVAS_INTERNAL_SECRET,
     imageRelayOrigin: process.env.CANVAS_PRIMARY_IMAGE_RELAY_URL,
+    galleryOrigin: process.env.CANVAS_GALLERY_ORIGIN,
+    galleryRoot: process.env.CANVAS_GALLERY_ROOT,
+    galleryPathPrefix: process.env.CANVAS_GALLERY_PATH_PREFIX,
+    galleryReferenceTtlDays: process.env.CANVAS_GALLERY_REFERENCE_TTL_DAYS ? Number(process.env.CANVAS_GALLERY_REFERENCE_TTL_DAYS) : undefined,
     dashboardEntry: process.env.CANVAS_DASHBOARD_ENTRY,
 });
 const http = createServer(hosted.app);

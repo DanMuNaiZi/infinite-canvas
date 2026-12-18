@@ -224,6 +224,7 @@ function PaymentPrompt({ quote }: { quote: BoardPaymentPrompt }) {
     const source = quote.source === "wallet" ? "个人余额" : "普通订阅";
     return <CanvasDialog title="确认本次生图费用" open onClose={() => quote.answer("cancel")} width={490}>
         <div className="generation-workspace-controls space-y-3 text-sm leading-6">
+            {quote.imageCount > 1 && <p>本次确认适用于这批最多 {quote.imageCount} 张图片，各张会并发提交，分别按实际结果结算。</p>}
             <p>{quote.requoted ? "报价已更新，请重新确认。" : "本次无法使用无限画布专包。"}将从你的<strong>{source}</strong>扣除最多 <strong className="tabular-nums">{quota.format(quote.maxQuota)}</strong> 额度。</p>
             {needsConsent && <label className="flex items-center gap-2">
                 <input type="checkbox" className="workbench-checkbox size-4 shrink-0" checked={consent} onChange={(event) => setConsent(event.target.checked)} />

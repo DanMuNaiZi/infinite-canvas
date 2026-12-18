@@ -127,6 +127,7 @@ export function createHostedBoards(options: {
     internalSecret: string;
     shutdown: AbortSignal;
     archiveImageResult: (result: unknown, storage: FsStorage, target: BoardImageTarget | undefined, options: BoardImageArchiveOptions) => Promise<unknown>;
+    sendGalleryAsset?: (res: Response, storage: FsStorage, rawPath: string) => Promise<void>;
 }) {
     const boardRoot = path.join(options.dataDir, "boards");
     mkdirSync(boardRoot, { recursive: true, mode: 0o700 });
@@ -521,6 +522,11 @@ export function createHostedBoards(options: {
         try {
             const { storage, app } = await lease.store;
             if (auth.signal.aborted) return;
+            const galleryMatch = /^\/gallery\/images\/(.+)$/.exec(rest);
+            if (galleryMatch) {
+                if (method !== "GET" || !options.sendGalleryAsset) return sendError(res, 404, "BOARD_NOT_FOUND");
+                return options.sendGalleryAsset(res, storage, galleryMatch[1]);
+            }
             if (rest === "/document") {
                 if (method === "GET") {
                     const document = await storage.readBoardDocument(boardId);

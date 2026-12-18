@@ -307,6 +307,45 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     assert.equal((await restarted.call(media, "bob")).status, 404);
 });
 
+test("gallery references follow active canvas projects and expire after inactivity", async (t) => {
+    const root = await mkdtemp(path.join(tmpdir(), "canvas-gallery-"));
+    const webRoot = path.join(root, "web");
+    const dataDir = path.join(root, "data");
+    const galleryRoot = path.join(root, "gallery");
+    const internalSecret = "canvas-gallery-secret-12345678901234567890";
+    await mkdir(webRoot);
+    await writeFile(path.join(webRoot, "index.html"), "canvas web");
+    await mkdir(galleryRoot, { recursive: true });
+    await writeFile(path.join(galleryRoot, "asset.png"), "image");
+    const projectPath = path.join(dataDir, "users", "7", "projects", "active.json");
+    const now = new Date().toISOString();
+    const document = {
+        schemaVersion: 1, id: "active", title: "Active", createdAt: now, updatedAt: now,
+        nodes: [{ id: "image", type: "image", title: "Image", position: { x: 0, y: 0 }, width: 100, height: 100,
+            metadata: { status: "success", galleryPath: "asset.png", content: "/api/gallery/images/asset.png" } }],
+        connections: [],
+    };
+    await mkdir(path.dirname(projectPath), { recursive: true });
+    await writeFile(projectPath, JSON.stringify({ key: "active", value: document }));
+    const hosted = createHostedCanvasApp({
+        dataDir, webRoot, newApiOrigin: "http://127.0.0.1:1", canvasOrigin, dashboardOrigin,
+        internalSecret, galleryOrigin: "http://gallery.example.test:3005", galleryRoot,
+        galleryReferenceTtlDays: 1,
+    });
+    const http = await listen(hosted.app);
+    t.after(async () => { await hosted.close(); await http.close(); await rm(root, { recursive: true, force: true }); });
+    const headers = { authorization: "Bearer " + internalSecret, "x-canvas-internal-secret": internalSecret };
+    const active = await fetch(http.base + "/api/gallery/references", { headers });
+    assert.equal(active.status, 200);
+    assert.deepEqual(await active.json(), { references: [{ path: "asset.png" }] });
+
+    document.updatedAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+    await writeFile(projectPath, JSON.stringify({ key: "active", value: document }));
+    const expired = await fetch(http.base + "/api/gallery/references", { headers });
+    assert.equal(expired.status, 200);
+    assert.deepEqual(await expired.json(), { references: [] });
+});
+
 test("shared boards apply gateway permissions and preserve overlapping edits and private files", async (t) => {
     const root = await mkdtemp(path.join(tmpdir(), "canvas-boards-"));
     const webRoot = path.join(root, "web");

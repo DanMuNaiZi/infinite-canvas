@@ -29,8 +29,24 @@ export type BoardPaymentPrompt = {
     maxQuota: number;
     mode: BoardPaymentPreference["mode"] | undefined;
     requoted: boolean;
+    imageCount: number;
     answer: (choice: PaymentChoice) => void;
 };
+export type BoardImageBatch = {
+    board: string;
+    actor: number | undefined;
+    targets: Map<string, string | undefined>;
+    approved?: { source: "wallet" | "subscription"; maxQuota: number; choice: Exclude<PaymentChoice, "cancel"> };
+    cancelled?: boolean;
+    savingPreference?: boolean;
+};
+
+export function createBoardImageBatch(board: string, nodeId: string, slotIds: string[]): BoardImageBatch {
+    return {
+        board, actor: hostedBoardActor(),
+        targets: new Map(slotIds.map((slotId) => [JSON.stringify([board, nodeId, slotId]), undefined])),
+    };
+}
 const listeners = new Set<() => void>();
 let prompt: BoardPaymentPrompt | undefined;
 let paymentTurn = Promise.resolve();
@@ -65,7 +81,7 @@ async function approveQuote(quote: Omit<BoardPaymentPrompt, "answer">, signal: A
     }
 }
 
-export async function requestBoardImage(board: string, input: RequestInfo | URL, init?: RequestInit) {
+export async function requestBoardImage(board: string, input: RequestInfo | URL, init?: RequestInit, imageBatch?: BoardImageBatch) {
     const urlInput = input instanceof Request ? input : new URL(input, location.origin);
     const browserRequest = new Request(urlInput, init);
     const url = new URL(browserRequest.url);
@@ -84,6 +100,10 @@ export async function requestBoardImage(board: string, input: RequestInfo | URL,
         if (value) headers.set(name, value);
     }
     headers.set("Idempotency-Key", requestId);
+    const target = headers.get("X-Canvas-Image-Target");
+    const batch = imageBatch?.board === board && imageBatch.actor === actor && target !== null &&
+        imageBatch.targets.has(target) && imageBatch.targets.get(target) === undefined ? imageBatch : undefined;
+    if (batch && target !== null) batch.targets.set(target, requestId);
 
     async function submit() {
         try {
@@ -110,7 +130,7 @@ export async function requestBoardImage(board: string, input: RequestInfo | URL,
             headers.get("X-Canvas-Payment-Confirmation") === quote.confirmation) return response;
         await response.body?.cancel();
 
-        // Batch requests wait for the first paid receipt before applying the user's choice.
+        // Only the approval dialog is serialized. Confirmed image requests run independently.
         const previous = paymentTurn;
         const turn = Promise.withResolvers<void>();
         paymentTurn = turn.promise;
@@ -120,20 +140,31 @@ export async function requestBoardImage(board: string, input: RequestInfo | URL,
             signal.throwIfAborted();
             const requoted = headers.has("X-Canvas-Payment-Confirmation");
             const automatic = preference?.mode === "automatic" && !requoted;
-            const choice = automatic ? "once" : await approveQuote({
-                id: requestId, source: quote.source, maxQuota: quote.max_quota, mode: preference?.mode, requoted,
+            const approved = !requoted && batch?.approved?.source === quote.source &&
+                quote.max_quota <= batch.approved.maxQuota ? batch.approved : undefined;
+            const imageCount = batch && !batch.approved && !requoted &&
+                Number.isSafeInteger(quote.max_quota * batch.targets.size) ? batch.targets.size : 1;
+            const choice = batch?.cancelled ? "cancel" : automatic ? "once" : approved?.choice ?? await approveQuote({
+                id: requestId, source: quote.source, maxQuota: quote.max_quota * imageCount,
+                mode: preference?.mode, requoted, imageCount,
             }, signal);
+            if (choice === "cancel" && batch) batch.cancelled = true;
             signal.throwIfAborted();
             if (choice === "cancel" || !actor || actor !== hostedBoardActor() || board !== hostedBoardScope()) {
+                if (batch) batch.cancelled = true;
                 return Response.json({ error: { message: "本次生图已取消，未进行个人扣费。" } }, { status: 400 });
             }
+            if (batch && !automatic && !batch.approved && !requoted && imageCount === batch.targets.size) {
+                batch.approved = { source: quote.source, maxQuota: quote.max_quota, choice };
+            }
             const saveChoice = preference && (preference.mode === "first" || choice === "remember");
-            if (!saveChoice) turn.resolve();
+            turn.resolve();
             if (automatic) headers.set("X-Canvas-Automatic-Payment", preference.revision);
             else headers.delete("X-Canvas-Automatic-Payment");
             headers.set("X-Canvas-Payment-Confirmation", quote.confirmation);
             response = await submit();
-            if (saveChoice && response.ok && !signal.aborted && actor === hostedBoardActor() && board === hostedBoardScope()) {
+            if (saveChoice && response.ok && !batch?.savingPreference && !signal.aborted && actor === hostedBoardActor() && board === hostedBoardScope()) {
+                if (batch) batch.savingPreference = true;
                 try {
                     await savePaymentPreference(board, {
                         mode: choice === "remember" ? "automatic" : "remind", requestId, revision: preference.revision,

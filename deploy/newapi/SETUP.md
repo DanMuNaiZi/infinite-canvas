@@ -2,7 +2,7 @@
 
 主站使用 `https://aaawinn.xyz`。同一个域名的 `8443` 由 Nginx 完整转发到本机 `127.0.0.1:13005` 上的账户画布，包括 `/api/` 和 `/v1/`。画布经 Docker 网络 `newapi-canvas` 访问 `http://new-api:3000`。原静态画布仍可通过原先监听的 `3005` 访问。网关重建期间主站会有短暂停机。发布包中的 Linux 网关程序面向 `x86_64`，二进制基于 New API 的 `68344f62a` 构建并包含画布账户接入改动。
 
-共享画板需要 New API 与画布容器配置相同的 `CANVAS_INTERNAL_SECRET`，值至少 32 字节。自动安装会从正在运行的 `new-api` 容器 `Config.Env` 读取该值，保存在 `/var/lib/newapi-canvas` 下权限为 `0600` 的 env 文件中，并通过该文件配置重建后的网关和新画布容器。值不会输出到终端或写入镜像。缺少有效密钥时，`--dry-run` 会明确停止并提示先配置 New API。
+共享画板需要 New API 与画布容器配置相同的 `CANVAS_INTERNAL_SECRET`，值至少 32 字节。自动安装会优先复用正在运行的 `new-api` 容器 `Config.Env` 中唯一有效的值。当前网关未配置该变量时，安装阶段自动生成高熵值。密钥会保存在 `/var/lib/newapi-canvas` 下权限为 `0600` 的 env 文件中，并通过该文件配置重建后的网关和新画布容器。值不会输出到终端或写入镜像。`--dry-run` 始终只读，缺少密钥时只提示安装会生成。
 
 ## 下载后首次安装
 
@@ -21,10 +21,33 @@ sha256sum --strict --quiet -c SHA256SUMS
 uname -m
 docker inspect --format '{{.Config.Image}}  {{index .Config.Labels "com.docker.compose.project"}}  {{index .Config.Labels "com.docker.compose.service"}}' new-api
 docker network inspect newapi-canvas >/dev/null 2>&1 || docker network create newapi-canvas
+export CANVAS_GALLERY_HOST_ROOT=/root/chatgpt2api/data/images
+export CANVAS_GALLERY_ORIGIN=http://43.173.86.228:3005
+export CANVAS_GALLERY_REFERENCE_TTL_DAYS=90
 bash deploy/deploy.sh --dry-run
 ```
 
 自动安装使用 Docker Compose v2、系统 Nginx、Python 3 和现有证书。它要求 `/etc/nginx/conf.d/infinite-canvas-8443.conf` 是专用于 8443 且已被 Nginx 加载的常规文件，证书使用 `/etc/letsencrypt/live/aaawinn.xyz/{fullchain,privkey}.pem`。缺少 Compose 项目或服务名称、证书路径不同，或配置文件由同个站点的多个虚拟主机共用，走下文手动接入。
+
+`CANVAS_GALLERY_HOST_ROOT` 是宿主机号池图片目录，画布容器会以只读方式挂载到 `/var/lib/gallery`。`CANVAS_GALLERY_ORIGIN` 必须与号池返回图片 URL 的协议、主机和端口一致。画布只在画布项目最近活动时间未超过 `CANVAS_GALLERY_REFERENCE_TTL_DAYS` 时向号池报告引用路径，超过该时间后允许号池按自己的保留策略清理。画布仅保存图库路径和受控代理地址，不会再保存图库图片副本。
+
+安装创建的画布容器会在 `newapi-canvas` 网络上使用固定别名 `canvas-3001`。要让号池读取引用保护清单，把号池容器接入同一个网络：
+
+```bash
+docker network connect --alias chatgpt2api newapi-canvas chatgpt2api 2>/dev/null || true
+```
+
+号池配置使用画布容器地址，不使用对外端口：
+
+```yaml
+image:
+  reference_protection_url: http://canvas-3001:3000/api/gallery/references
+  reference_protection_secret: 与 CANVAS_INTERNAL_SECRET 相同
+  reference_protection_timeout_secs: 5
+  reference_protection_cache_secs: 60
+```
+
+修改号池配置后重启号池容器。图片文件仍由号池的 `/root/chatgpt2api/data/images` 提供，画布只读挂载该目录，画布不会再保存第二份原图。
 
 先按当前数据库备份流程保存 New API 主库和独立的日志库（如果配置了）。网关启动会执行应用自身的迁移。若为 SQLite，网关所用文件需要在绑定目录或数据卷中。现有库只在容器可写层时，先停止写入，用 `docker cp` 离线备份完整数据库目录，再将原数据库文件迁入绑定目录或卷并按原启动方式验证。下面的回滚恢复服务配置和镜像，数据库恢复使用你保存的数据库备份。
 
@@ -88,7 +111,7 @@ bash deploy/deploy.sh rollback
 
 适用于 `docker run`、systemd 等原部署方式，也可用于不符合自动安装条件的 Compose。以下命令在 Ubuntu root Shell 和发布包根目录执行。先确认原网关运行并备份数据库，保留原启动脚本、环境文件和镜像。监控系统自动重建容器时，在切换期间暂停其重建动作。
 
-手动接入时，先确保 `new-api` 的 `Config.Env` 中已有至少 32 字节的 `CANVAS_INTERNAL_SECRET`，再让画布容器通过 root 私有 env 文件加载同一个值。New API 与画布的值必须完全一致。
+手动接入时，可以先在 `new-api` 的 `Config.Env` 中配置至少 32 字节的 `CANVAS_INTERNAL_SECRET`，也可以由自动安装在安装阶段生成。画布容器通过 root 私有 env 文件加载同一个值。New API 与画布的值必须完全一致。
 
 ### 准备镜像和画布
 
@@ -117,12 +140,18 @@ docker volume create infinite-canvas-account-data
 canvas_name="infinite-canvas-account-${backup_dir##*.}"
 printf '%s\n' "$canvas_name" > "$backup_dir/canvas.name"
 docker run -d --name "$canvas_name" --restart unless-stopped --network newapi-canvas \
+  --network-alias canvas-3001 \
   -p 127.0.0.1:13005:3000 \
   --mount type=volume,source=infinite-canvas-account-data,target=/var/lib/canvas \
+  --mount type=bind,source=/root/chatgpt2api/data/images,target=/var/lib/gallery,readonly \
   -e CANVAS_DATA_DIR=/var/lib/canvas \
   -e CANVAS_NEW_API_URL=http://new-api:3000 \
   -e CANVAS_ORIGIN=https://aaawinn.xyz:8443 \
   -e CANVAS_DASHBOARD_ORIGIN=https://aaawinn.xyz \
+  -e CANVAS_GALLERY_ORIGIN=http://43.173.86.228:3005 \
+  -e CANVAS_GALLERY_ROOT=/var/lib/gallery \
+  -e CANVAS_GALLERY_PATH_PREFIX=/images/ \
+  -e CANVAS_GALLERY_REFERENCE_TTL_DAYS=90 \
   local/infinite-canvas:canvas-account-v1
 curl --noproxy '*' -fsS http://127.0.0.1:13005/health
 docker exec "$canvas_name" node -e 'const fs=require("node:fs"); const probe=fs.mkdtempSync(process.env.CANVAS_DATA_DIR+"/.write-check-"); fs.rmdirSync(probe)'

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import type { PluginMenuItem } from "@infinite-canvas/plugin-sdk";
 import { PluginError } from "@infinite-canvas/shared/plugins";
 import { CanvasMenuContent } from "./canvas-menu-content";
 import { CanvasToolbarContent } from "./canvas-toolbar-content";
@@ -24,7 +25,11 @@ const backgroundOptions = [
     { value: "blank", label: "空白", Icon: Square },
 ] as const;
 
-export function CanvasToolbar({ session, view }: { session: CanvasSession; view: CanvasViewController }) {
+export function CanvasToolbar({ session, view, imageGroupActions = [] }: {
+    session: CanvasSession;
+    view: CanvasViewController;
+    imageGroupActions?: PluginMenuItem[];
+}) {
     const rootRef = useRef<HTMLDivElement>(null);
     const project = useCanvasStore((state) => state.projects.find((item) => item.id === session.projectId));
     const colorTheme = useThemeStore((state) => state.theme);
@@ -62,7 +67,7 @@ export function CanvasToolbar({ session, view }: { session: CanvasSession; view:
     return (
         <div ref={rootRef} className="pointer-events-none absolute bottom-5 z-50 flex justify-center" style={{ left: 300, right: 16 }} data-canvas-bottom-toolbar>
             <div className="thin-scrollbar pointer-events-auto flex h-14 max-w-full items-center gap-1 overflow-x-auto rounded-xl border px-2 shadow-lg backdrop-blur [&>*]:shrink-0" style={dockStyle}>
-                <CanvasToolbarContent target={{ location: "canvas.toolbar" }} items={[]} showLabels={false} />
+                <CanvasToolbarContent target={{ location: "canvas.toolbar" }} items={imageGroupActions} showLabels={false} />
             </div>
 
             {panel === "extensions" ? (

@@ -18,6 +18,11 @@ if [[ $MODE == install || $MODE == --dry-run ]]; then
     RELEASE_DIR=${2:-$RELEASE_DIR}
 fi
 ACCEPT_COMPOSE_CONFIG=${CANVAS_ACCEPT_COMPOSE_CONFIG:-0}
+GALLERY_HOST_ROOT=${CANVAS_GALLERY_HOST_ROOT:-}
+GALLERY_ORIGIN=${CANVAS_GALLERY_ORIGIN:-}
+GALLERY_REFERENCE_TTL_DAYS=${CANVAS_GALLERY_REFERENCE_TTL_DAYS:-90}
+gallery_mount_args=()
+gallery_env_args=()
 
 say() { printf '%s\n' "$*"; }
 die() { say "$*" >&2; exit 1; }
@@ -26,41 +31,69 @@ container_id() { docker inspect --format '{{.Id}}' "$1"; }
 image_id() { docker inspect --format '{{.Image}}' "$1"; }
 running() { [[ $(docker inspect --format '{{.State.Running}}' "$1" 2>/dev/null) == true ]]; }
 
-canvas_internal_secret_valid() {
+configure_gallery() {
+    if [[ -z $GALLERY_HOST_ROOT && -z $GALLERY_ORIGIN ]]; then
+        return
+    fi
+    [[ -n $GALLERY_HOST_ROOT && -n $GALLERY_ORIGIN ]] ||
+        die '图库接入需要同时设置 CANVAS_GALLERY_HOST_ROOT 和 CANVAS_GALLERY_ORIGIN。'
+    [[ -d $GALLERY_HOST_ROOT && ! -L $GALLERY_HOST_ROOT ]] ||
+        die "图库目录不存在或不是普通目录：$GALLERY_HOST_ROOT"
+    [[ $GALLERY_REFERENCE_TTL_DAYS =~ ^[1-9][0-9]*$ ]] ||
+        die 'CANVAS_GALLERY_REFERENCE_TTL_DAYS 必须是正整数。'
+    gallery_mount_args=(--mount "type=bind,source=$GALLERY_HOST_ROOT,target=/var/lib/gallery,readonly")
+    gallery_env_args=(
+        -e "CANVAS_GALLERY_ORIGIN=$GALLERY_ORIGIN"
+        -e "CANVAS_GALLERY_ROOT=/var/lib/gallery"
+        -e "CANVAS_GALLERY_PATH_PREFIX=/images/"
+        -e "CANVAS_GALLERY_REFERENCE_TTL_DAYS=$GALLERY_REFERENCE_TTL_DAYS"
+    )
+    say "已配置共享图库：$GALLERY_ORIGIN，清理保护期 ${GALLERY_REFERENCE_TTL_DAYS} 天。"
+}
+
+canvas_internal_secret_status() {
     docker inspect --format '{{json .Config.Env}}' new-api |
         python3 -c '
 import json, sys
+import re
 
 try:
     environment = json.load(sys.stdin)
     values = [item.split("=", 1)[1] for item in environment if item.startswith("CANVAS_INTERNAL_SECRET=")]
-    secret = values[0]
-    valid = len(values) == 1 and len(secret.encode("utf-8")) >= 32 and not any(char in secret for char in "\r\n\x00")
-except (IndexError, TypeError, UnicodeEncodeError, json.JSONDecodeError):
-    valid = False
-sys.exit(0 if valid else 1)'
+except (TypeError, json.JSONDecodeError):
+    sys.exit(11)
+if not values:
+    sys.exit(10)
+secret = values[0]
+valid = len(values) == 1 and re.fullmatch(r"[A-Za-z0-9._~:/?@!+=-]{32,}", secret) is not None
+sys.exit(0 if valid else 11)'
 }
 
 write_canvas_internal_env() {
     local destination=$1
     docker inspect --format '{{json .Config.Env}}' new-api |
         python3 -c '
-import json, os, sys
+import json, os, re, secrets, sys
 
 destination = sys.argv[1]
 try:
     environment = json.load(sys.stdin)
     values = [item.split("=", 1)[1] for item in environment if item.startswith("CANVAS_INTERNAL_SECRET=")]
-    secret = values[0]
-    valid = len(values) == 1 and len(secret.encode("utf-8")) >= 32 and not any(char in secret for char in "\r\n\x00")
-except (IndexError, TypeError, UnicodeEncodeError, json.JSONDecodeError):
-    valid = False
-if not valid:
+except (TypeError, json.JSONDecodeError):
     sys.exit(1)
-descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-    file.write("CANVAS_INTERNAL_SECRET=" + secret + "\n")
-os.chmod(destination, 0o600)' "$destination" ||
+if not values:
+    secret = secrets.token_hex(32)
+else:
+    secret = values[0]
+    if len(values) != 1 or re.fullmatch(r"[A-Za-z0-9._~:/?@!+=-]{32,}", secret) is None:
+        sys.exit(1)
+try:
+    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w", encoding="ascii") as file:
+        file.write("CANVAS_INTERNAL_SECRET=" + secret + "\n")
+        os.fchmod(file.fileno(), 0o600)
+except OSError:
+    sys.exit(1)' "$destination" ||
         die '无法从运行中的 new-api 安全保存 CANVAS_INTERNAL_SECRET。'
 }
 
@@ -68,7 +101,7 @@ canvas_internal_env_matches_gateway() {
     local source=$1
     docker inspect --format '{{json .Config.Env}}' new-api |
         python3 -c '
-import hmac, json, os, stat, sys
+import hmac, json, os, re, stat, sys
 
 try:
     environment = json.load(sys.stdin)
@@ -79,7 +112,7 @@ try:
         raise OSError("invalid secret file permissions")
     saved_line = open(sys.argv[1], encoding="utf-8").read().rstrip("\n")
     saved = saved_line.removeprefix("CANVAS_INTERNAL_SECRET=")
-    matches = len(values) == 1 and hmac.compare_digest(current, saved)
+    matches = len(values) == 1 and re.fullmatch(r"[A-Za-z0-9._~:/?@!+=-]{32,}", current) is not None and hmac.compare_digest(current, saved)
 except (IndexError, OSError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
     matches = False
 sys.exit(0 if matches else 1)' "$source"
@@ -304,8 +337,14 @@ read_state() {
 
 preflight() {
     running new-api || die '容器 new-api 当前没有运行。'
-    canvas_internal_secret_valid ||
-        die '运行中的 new-api 未配置有效的 CANVAS_INTERNAL_SECRET（至少 32 字节）。请先在 New API 容器配置该密钥，再重新运行预检。'
+    if canvas_internal_secret_status; then
+        say '运行中的 new-api 有唯一有效的 CANVAS_INTERNAL_SECRET，安装时将复用。'
+    else
+        local secret_status=$?
+        [[ $secret_status == 10 ]] ||
+            die '运行中的 new-api 的 CANVAS_INTERNAL_SECRET 重复、无效或无法安全写入 env-file，请检查后重试。'
+        say '运行中的 new-api 未配置 CANVAS_INTERNAL_SECRET；预检不会写入密钥，安装时会自动生成并同时配置网关与画布。'
+    fi
     discover_compose
     [[ $( "${compose[@]}" ps -q "$service" ) == "$(container_id new-api)" ]] || die 'Compose 服务与运行中的 new-api 容器不一致。'
     rendered_hash=$(compose_hash)
@@ -341,6 +380,7 @@ preflight() {
 if [[ $MODE == --dry-run ]]; then
     [[ ! -e $STATE/current ]] || die '已有安装记录，请用 reapply 或 rollback。'
     preflight
+    configure_gallery
     say '只读检查通过。安装将重建 new-api 服务，然后验证网关和画布后切换 8443。'
     exit
 fi
@@ -396,6 +436,7 @@ fi
 
 [[ ! -e $STATE/current ]] || die '已有安装记录，请用 reapply 或 rollback。'
 preflight
+configure_gallery
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 run_dir=$(mktemp -d "$STATE/run-$stamp-XXXXXX")
 base_tag=local/new-api:before-canvas-${run_dir##*/}
@@ -447,11 +488,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 docker volume create "$VOLUME" >/dev/null
-docker create --name "$canvas_name" --restart unless-stopped --network "$NETWORK" \
+docker create --name "$canvas_name" --restart unless-stopped --network "$NETWORK" --network-alias canvas-3001 \
     --env-file "$run_dir/canvas-internal.env" \
-    -p 127.0.0.1:13005:3000 --mount "type=volume,source=$VOLUME,target=/var/lib/canvas" \
+    -p 127.0.0.1:13005:3000 --mount "type=volume,source=$VOLUME,target=/var/lib/canvas" "${gallery_mount_args[@]}" \
     -e CANVAS_DATA_DIR=/var/lib/canvas -e CANVAS_NEW_API_URL=http://new-api:3000 -e "CANVAS_ORIGIN=$ORIGIN" \
-    -e "CANVAS_DASHBOARD_ORIGIN=$SITE" -e CANVAS_WEB_ROOT=/app/apps/web/dist -e PORT=3000 "$CANVAS_IMAGE" > "$run_dir/canvas.id"
+    -e "CANVAS_DASHBOARD_ORIGIN=$SITE" -e CANVAS_WEB_ROOT=/app/apps/web/dist -e PORT=3000 \
+    "${gallery_env_args[@]}" "$CANVAS_IMAGE" > "$run_dir/canvas.id"
 canvas_id=$(cat "$run_dir/canvas.id")
 docker start "$canvas_id" >/dev/null
 retry canvas_ready http://127.0.0.1:13005 || die '托管画布未通过本机健康检查。'

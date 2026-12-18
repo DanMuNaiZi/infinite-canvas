@@ -6,7 +6,7 @@ import type { ArchiveResource } from "./work-archive.js";
 const text = z.string();
 const number = z.number();
 const key = text.min(1).optional();
-const media = z.object({ storageKey: key, width: number, height: number, bytes: number, mimeType: text });
+const media = z.object({ storageKey: key, width: number, height: number, bytes: number, mimeType: text, galleryPath: text.optional(), sourceUrl: text.url().optional() });
 const defaultAssetFolderId = "default";
 const asset = z.object({
     id: text.min(1), title: text, coverUrl: text, createdAt: text, updatedAt: text,

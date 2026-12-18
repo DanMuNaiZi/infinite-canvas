@@ -7,7 +7,7 @@ export function isHostedGrokVideo(scriptId: string) {
 }
 
 type Grant = { token: string; userId: string | number; expiresAt: number };
-const dataRoute = /^\/api\/(?:canvas\/boards(?:\/|$)|hosted\/me$|(?:storage|assets|storage-inspection)(?:\/|$)|workspace-config$|channels$|archive\/install$)/;
+const dataRoute = /^\/api\/(?:canvas\/boards(?:\/|$)|gallery\/images\/|hosted\/me$|(?:storage|assets|storage-inspection)(?:\/|$)|workspace-config$|channels$|archive\/install$)/;
 const modelRoute = /^\/v1(?:beta)?\//;
 let session: { signal: AbortSignal; request: typeof fetch } | undefined;
 
