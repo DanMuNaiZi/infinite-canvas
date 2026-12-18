@@ -36,7 +36,7 @@ jobs:
           cache-from: type=gha,scope=hosted-workspace
           cache-to: type=gha,mode=max,scope=hosted-workspace
       - name: Verify account isolation and model requests
-        run: docker run --rm --network none --entrypoint node "$IMAGE:sha-$GITHUB_SHA" --import tsx --test packages/server/src/server/hosted.test.ts
+        run: docker run --rm --network none --entrypoint node "$IMAGE:sha-$GITHUB_SHA" --import tsx --test packages/server/src/server/hosted.test.ts packages/server/src/server/prompt-draw.test.ts
       - name: Start the published entry point
         shell: bash
         run: |

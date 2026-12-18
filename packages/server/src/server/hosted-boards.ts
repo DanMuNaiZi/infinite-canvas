@@ -2,12 +2,15 @@ import express, { type Express, type Request, type Response } from "express";
 import { mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { archiveThreadSchema } from "@infinite-canvas/shared/chat";
 import { canvasDocumentSchema } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { StorageError } from "@infinite-canvas/shared/storage-data";
 import { FsStorage } from "../storage/fs-storage.js";
 import { hostedAssetBytes, mountStorage, videoConnectionSchema } from "./storage.js";
+import { createPromptDrawService, PromptDrawError } from "./prompt-draw-service.js";
+import { promptDrawConfigSchema, promptDrawImportSchema } from "@infinite-canvas/shared/prompt-draw-admin";
 
 const prefix = "/api/canvas/boards";
 const gatewayPrefix = "/api/canvas/internal/boards";
@@ -71,9 +74,12 @@ type BoardRequest = {
     grant: string;
     ip: string;
     signal: AbortSignal;
+    expiresAt: number;
+    assertSession: () => void;
     privateStorage: () => Promise<FsStorage>;
     watch: (storage: FsStorage, stillAllowed: () => Promise<boolean>) => void;
 };
+type BoardIdentity = Pick<BoardRequest, "userId" | "grant" | "ip" | "signal" | "expiresAt" | "assertSession">;
 
 function sendError(res: Response, status: number, code: string) {
     if (!res.destroyed) res.status(status).json({ error: { code } });
@@ -137,6 +143,10 @@ export function createHostedBoards(options: {
     const archives = new Map<string, Promise<ArchivedGeneration>>();
     const uploadChecks = new WeakMap<Request, () => Promise<void>>();
     const parseJSON = express.json({ limit: "30mb", inflate: false });
+    const promptDraw = createPromptDrawService(options.dataDir);
+    type BoardResolution = Awaited<ReturnType<typeof resolveBoard>>;
+    const access = new Map<string, { result: BoardResolution; expiresAt: number }>();
+    const resolving = new Map<string, ReturnType<typeof resolveBoard>>();
 
     async function acquire(boardId: string) {
         let lease = leases.get(boardId);
@@ -177,14 +187,14 @@ export function createHostedBoards(options: {
         })();
     }
 
-    function gatewayHeaders(auth: BoardRequest) {
+    function gatewayHeaders(auth: Pick<BoardRequest, "grant" | "ip">) {
         return new Headers({
             Authorization: "Bearer " + auth.grant, "X-Canvas-Internal-Secret": options.internalSecret,
             "X-Forwarded-For": auth.ip, "X-Real-IP": auth.ip,
         });
     }
 
-    async function metadata(auth: BoardRequest, body: Record<string, unknown>) {
+    async function metadata(auth: Pick<BoardRequest, "grant" | "ip" | "signal">, body: Record<string, unknown>) {
         const headers = gatewayHeaders(auth);
         headers.set("Content-Type", "application/json");
         return fetch(options.gatewayOrigin + gatewayPrefix, {
@@ -193,11 +203,51 @@ export function createHostedBoards(options: {
         });
     }
 
-    async function currentBoard(auth: BoardRequest, boardId: string) {
+    function assertActive(auth: Pick<BoardRequest, "signal" | "expiresAt" | "assertSession">) {
+        auth.signal.throwIfAborted();
+        auth.assertSession();
+        if (auth.expiresAt * 1000 <= Date.now()) throw Object.assign(new Error("Canvas Grant expired."), { status: 401 });
+    }
+
+    async function resolveBoard(auth: BoardIdentity, boardId: string) {
         const response = await metadata(auth, { action: "resolve", id: boardId });
-        if (!response.ok) return { response };
+        if (!response.ok) {
+            const failure = { status: response.status, retryAfter: response.headers.get("retry-after") };
+            await response.body?.cancel();
+            return { failure };
+        }
         const { data: board, canManageSharing } = decodeGateway(boardResponse, await response.json());
         return board.id === boardId && board.active ? { board: { ...board, canManageSharing: canManageSharing === true } } : {};
+    }
+
+    async function currentBoard(auth: BoardIdentity, boardId: string) {
+        assertActive(auth);
+        for (const [key, context] of access) {
+            if (context.expiresAt * 1000 <= Date.now()) access.delete(key);
+        }
+        const key = createHash("sha256").update(auth.ip + "\n" + auth.grant + "\n" + boardId).digest("hex");
+        let context = access.get(key)?.result;
+        if (!context) {
+            let pending = resolving.get(key);
+            if (!pending) {
+                pending = resolveBoard({ ...auth, signal: options.shutdown }, boardId).then(result => {
+                    // A denied board stays unavailable for this Grant. Rate limits and outages are retryable.
+                    const status = result.failure?.status;
+                    if ((!status || status === 403 || status === 404) && auth.expiresAt * 1000 > Date.now()) {
+                        access.set(key, { result, expiresAt: auth.expiresAt });
+                    }
+                    return result;
+                }).finally(() => resolving.delete(key));
+                resolving.set(key, pending);
+            }
+            context = await pending;
+        }
+        assertActive(auth);
+        if (!context.failure) return { board: context.board };
+        const { status, retryAfter } = context.failure;
+        return { response: new globalThis.Response(JSON.stringify({ error: { code: "BOARD_ACCESS_DENIED" } }), {
+            status, headers: { "Content-Type": "application/json", ...(retryAfter ? { "Retry-After": retryAfter } : {}) },
+        }) };
     }
 
     async function lacksImageGrant(auth: BoardRequest, boardId: string) {
@@ -499,6 +549,33 @@ export function createHostedBoards(options: {
         if (resolved.response) return sendGateway(res, resolved.response);
         const { board } = resolved;
         if (!board) return sendError(res, 404, "BOARD_NOT_FOUND");
+        if (rest === "/prompt-draw" || rest === "/prompt-draw/catalog" || rest === "/prompt-draw/versions") {
+            if (rest === "/prompt-draw") {
+                if (method !== "GET") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
+                const current = await promptDraw.pack(board.id);
+                assertActive(auth);
+                return void res.json({ data: { pack: current.pack, maxRisk: current.config.maxRisk, revision: current.config.revision } });
+            }
+            if (!allowMembers(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+            if (method === "GET" && rest === "/prompt-draw/catalog") {
+                const catalog = await promptDraw.catalog(board.id);
+                assertActive(auth);
+                return void res.json({ data: catalog });
+            }
+            if ((method !== "PUT" || rest !== "/prompt-draw/catalog") && (method !== "POST" || rest !== "/prompt-draw/versions")) {
+                return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
+            }
+            await readBody(req, res);
+            const beforeCommit = () => assertActive(auth);
+            let catalog;
+            if (method === "PUT") {
+                catalog = await promptDraw.configure(board.id, promptDrawConfigSchema.parse(req.body), auth.userId, beforeCommit);
+            } else {
+                const input = promptDrawImportSchema.parse(req.body);
+                catalog = await promptDraw.importPack(board.id, input.pack, input.revision, auth.userId, beforeCommit);
+            }
+            return void res.json({ data: catalog });
+        }
         if (rest === "/payment-preference") return handlePaymentPreference(req, res, auth, board, method);
         if (rest === "/v1/models") {
             if (method !== "GET") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
@@ -555,8 +632,11 @@ export function createHostedBoards(options: {
                 if (method === "GET") {
                     const document = await storage.readBoardDocument(boardId);
                     if (!document) return sendError(res, 404, "BOARD_NOT_FOUND");
+                    const draw = await promptDraw.summary(board.id);
+                    assertActive(auth);
                     return void res.json({
                         ...document, role: board.role, canConfigureBilling: board.canConfigureBilling, canManageSharing: board.canManageSharing,
+                        promptDraw: draw,
                     });
                 }
                 if (method !== "PUT") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
@@ -566,11 +646,12 @@ export function createHostedBoards(options: {
                 const checked = await currentBoard(auth, boardId);
                 if (checked.response) return sendGateway(res, checked.response);
                 if (!checked.board || !allowEdit(checked.board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
-                const saved = await storage.saveBoardDocument(boardId, document, version, clientId);
+                const saved = await storage.saveBoardDocument(boardId, document, version, clientId, () => assertActive(auth));
                 if (!saved.saved) return void res.status(409).json({ error: { code: "BOARD_VERSION_CONFLICT" }, version: saved.version });
                 return void res.json({
                     document: saved.document, version: saved.version, role: checked.board.role,
                     canConfigureBilling: checked.board.canConfigureBilling, canManageSharing: checked.board.canManageSharing,
+                    promptDraw: await promptDraw.summary(board.id),
                 });
             }
             if (rest === "/video-connection" && method === "POST") {
@@ -586,7 +667,7 @@ export function createHostedBoards(options: {
                 auth.watch(storage, async () => {
                     const check = await currentBoard(auth, boardId);
                     await check.response?.body?.cancel();
-                    // Reconnecting refreshes the document permissions even when the board is idle.
+                    // Each connection is limited to the lifetime of its Grant.
                     return check.board?.role === board.role && check.board.canManageSharing === board.canManageSharing &&
                         check.board.canConfigureBilling === board.canConfigureBilling;
                 });
@@ -634,10 +715,28 @@ export function createHostedBoards(options: {
     }
 
     return {
+        async permissions(auth: BoardIdentity, boardId: string) {
+            const current = await currentBoard(auth, boardId);
+            if (current.response) {
+                const status = current.response.status;
+                await current.response.body?.cancel();
+                if (status !== 401 && status !== 403 && status !== 404) throw new Error("Canvas board authorization unavailable.");
+            }
+            if (!current.board) return null;
+            const draw = await promptDraw.summary(boardId);
+            assertActive(auth);
+            return {
+                boardId, role: current.board.role, canEdit: allowEdit(current.board),
+                canManage: allowMembers(current.board), canConfigureBilling: current.board.canConfigureBilling === true,
+                promptDraw: draw, expiresAt: auth.expiresAt,
+            };
+        },
         async handle(req: Request, res: Response, auth: BoardRequest, next: (error?: unknown) => void) {
             try { await dispatch(req, res, auth, next); }
             catch (error) {
-                if (error instanceof z.ZodError) sendError(res, 400, "BOARD_INVALID_REQUEST");
+                if (error instanceof PromptDrawError) res.status(error.status).json({ error: { code: error.code, message: error.message } });
+                else if ((error as { status?: number })?.status === 401) res.set("X-Canvas-Session-Invalid", "1").sendStatus(401);
+                else if (error instanceof z.ZodError) sendError(res, 400, "BOARD_INVALID_REQUEST");
                 else if ((error as { status?: number })?.status === 409) sendError(res, 409, "BOARD_PROJECT_BUSY");
                 else next(error);
             }

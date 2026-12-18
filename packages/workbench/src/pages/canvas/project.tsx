@@ -4,7 +4,7 @@ import { getPluginErrorMessage, PluginError } from "@infinite-canvas/shared/plug
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import type { DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { FoldHorizontal, Group, LoaderCircle, UnfoldHorizontal, Video } from "lucide-react";
+import { Dice5, FoldHorizontal, Group, LoaderCircle, UnfoldHorizontal, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 
 import { useConfigStore } from "@workbench/stores/use-config-store";
@@ -83,6 +83,8 @@ import { pasteSystemClipboard } from "./clipboard";
 import { boardEndpoint, boardRoleLabels, canManageBoard, getBoardStatus, hostedBoardScope, subscribeBoardStatus, type SharedBoard } from "@workbench/lib/shared-boards";
 import { BoardContents, BoardUsage, useBoardGenerationHistory } from "./shared-boards";
 import { BoardManagement } from "./components/board-management";
+import { CanvasPromptDrawDialog } from "@workbench/components/canvas/canvas-prompt-draw";
+import { usePromptDrawAccess } from "@workbench/lib/prompt-draw";
 import { exportCanvasProjects } from "@workbench/lib/canvas/canvas-export";
 import { useQuery } from "@tanstack/react-query";
 
@@ -1377,7 +1379,8 @@ function SharedBoardActions({ project, role, imageGroups }: {
     role?: SharedBoard["role"];
     imageGroups: { total: number; expanded: number; setExpanded: (expanded: boolean) => void };
 }) {
-    const [view, setView] = useState<"management" | "usage" | "contents" | "conflict" | null>(null);
+    const [view, setView] = useState<"management" | "usage" | "contents" | "conflict" | "draw" | null>(null);
+    const drawAccess = usePromptDrawAccess();
     useBoardGenerationHistory(project.id);
     const status = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
     const { conflict, canConfigureBilling } = status;
@@ -1406,6 +1409,9 @@ function SharedBoardActions({ project, role, imageGroups }: {
             {role === "viewer" && <span className="max-w-60 truncate text-sm">{project.title}</span>}
             {conflict && <Button size="sm" variant="outline" onClick={() => { setView("conflict"); setError(""); }}>处理保存冲突</Button>}
             {role && <span className="text-xs text-muted-foreground">{boardRoleLabels[role]}</span>}
+            {role === "viewer" && drawAccess && <Button size="sm" variant="ghost" onClick={() => setView("draw")}>
+                <Dice5 className="size-4" />提示词抽卡
+            </Button>}
             {role === "viewer" && imageGroups.total > 0 && <>
                 <Button size="sm" variant="ghost" title="展开全部图片组" disabled={imageGroups.expanded === imageGroups.total} onClick={() => imageGroups.setExpanded(true)}>
                     <UnfoldHorizontal className="size-4" />全部展开
@@ -1418,6 +1424,7 @@ function SharedBoardActions({ project, role, imageGroups }: {
             <Button size="sm" variant="ghost" onClick={() => setView("usage")}>生图额度与历史</Button>
             {canManage && <Button size="sm" variant="ghost" onClick={() => setView("management")}>共享设置</Button>}
         </div>
+        {view === "draw" && <CanvasPromptDrawDialog open onClose={() => setView(null)} />}
         {canManage && view === "management" && <BoardManagement id={project.id} onClose={() => setView(null)} />}
         {view === "usage" && <BoardUsage id={project.id} canResolve={canManage && canConfigureBilling === true} onClose={() => setView(null)} />}
         {view === "contents" && <BoardContents id={project.id} onClose={() => setView(null)} /> }

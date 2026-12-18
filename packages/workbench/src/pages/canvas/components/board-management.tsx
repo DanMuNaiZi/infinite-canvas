@@ -8,6 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@infinite-canvas/plugin-sdk/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@infinite-canvas/plugin-sdk/ui/tabs";
 import { CanvasDialog } from "@workbench/components/canvas/canvas-dialog";
+import { PromptDrawManagement } from "./prompt-draw-management";
 import {
     boardData, boardEndpoint, boardJson, boardRoleLabels, canManageBoard, hostedBoardActor, hostedBoardScope,
     sharedBoardListQuery, type BoardGrant, type BoardMember, type BoardMembers, type SharedBoard,
@@ -209,9 +210,10 @@ export function BoardManagement({ id, onClose }: { id: string; onClose: () => vo
                 <TabsTrigger value="user" className="flex-none"><UserRound />成员 {userIds.length}</TabsTrigger>
                 <TabsTrigger value="group" className="flex-none"><Users />分组 {groups.length}</TabsTrigger>
                 <TabsTrigger value="settings" className="flex-none"><Settings2 />画板设置</TabsTrigger>
+                <TabsTrigger value="prompts" className="flex-none">抽卡与词库</TabsTrigger>
             </TabsList>
             {!edit && alert}
-            {tab !== "settings" && <div className="flex flex-wrap items-center gap-2">
+            {(tab === "user" || tab === "group") && <div className="flex flex-wrap items-center gap-2">
                 <label className="relative min-w-36 flex-1">
                     <Search className="absolute top-2.5 left-3 size-4 text-muted-foreground" aria-hidden />
                     <Input className="pl-9" type="search" aria-label="查找授权对象" placeholder={tab === "user" ? "搜索用户 ID" : "搜索分组名称"}
@@ -271,6 +273,9 @@ export function BoardManagement({ id, onClose }: { id: string; onClose: () => vo
                     <p className="text-muted-foreground">删除后所有人都将失去访问权限，画板不会转回私有。</p>
                     <Button variant="outline" className="text-destructive" disabled={busy} onClick={() => show({ kind: "delete" })}><Trash2 />删除共享画板</Button>
                 </div>}
+            </TabsContent>
+            <TabsContent value="prompts" forceMount hidden={tab !== "prompts"}>
+                <PromptDrawManagement id={id} isActive={tab === "prompts"} />
             </TabsContent>
         </Tabs>
         {edit?.kind === "add" && <CanvasDialog title={edit.subjectKind === "user" ? "添加成员" : "添加分组"} open width={430} onClose={() => { if (!busy) show(); }}>

@@ -1,4 +1,5 @@
 import { beginHostedSession, dashboardOrigin, isHostedCanvas } from "@infinite-canvas/workbench/lib/hosted-session";
+import { sharedBoardIdFor } from "@infinite-canvas/workbench/lib/shared-boards";
 import { CANVAS_DASHBOARD_ORIGINS } from "./constant/runtime-config";
 
 const root = document.getElementById("root")!;
@@ -52,6 +53,7 @@ async function start() {
     showStatus("正在验证 New API 登录状态…");
     let unmount: (() => void) | undefined;
     let leaving = false;
+    let resumeUrl: URL | undefined;
     window.addEventListener("pagehide", () => { leaving = true; }, { once: true });
     window.addEventListener("pageshow", (event) => { if (event.persisted) location.reload(); });
     const session = beginHostedSession(CANVAS_DASHBOARD_ORIGINS ?? [dashboardOrigin], () => {
@@ -63,17 +65,22 @@ async function start() {
             locked.searchParams.set("canvasSessionEnded", "1");
             location.replace(locked);
         }
-    }, () => showStatus("画布验证服务暂时繁忙，将自动重试。"));
+    }, () => showStatus("画布验证服务暂时繁忙，将自动重试。"), (userId, initial) => {
+        const current = new URL(location.href);
+        if (initial && (current.pathname === "/canvas" || current.pathname === "/canvas/")) {
+            resumeUrl = undefined;
+            try {
+                const last = sessionStorage.getItem("canvas:last-project:" + userId);
+                if (last && /^[\w-]{1,128}(?:\?shared=1)?$/.test(last)) resumeUrl = new URL("/canvas/" + last, current);
+            } catch { /* The server library still works when browser storage is disabled. */ }
+        }
+        return sharedBoardIdFor(initial && resumeUrl ? resumeUrl : current);
+    });
     try {
         const userId = await session.ready;
         showStatus("正在加载画布…");
         const resumeKey = "canvas:last-project:" + userId;
-        if (location.pathname === "/canvas" || location.pathname === "/canvas/") {
-            try {
-                const last = sessionStorage.getItem(resumeKey);
-                if (last && /^[\w-]{1,128}(?:\?shared=1)?$/.test(last)) history.replaceState(null, "", "/canvas/" + last);
-            } catch { /* The server library still works when browser storage is disabled. */ }
-        }
+        if (resumeUrl) history.replaceState(null, "", resumeUrl);
         const { startHosted } = await import("@infinite-canvas/workbench/startup/hosted");
         session.signal.throwIfAborted();
         await startHosted(userId);

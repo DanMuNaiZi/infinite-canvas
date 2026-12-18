@@ -268,11 +268,11 @@ export class FsStorage {
         return pending;
     }
 
-    private async replace(collection: string, record: StorageRecord, clientId: string) {
+    private async replace(collection: string, record: StorageRecord, clientId: string, beforeCommit?: () => void) {
         if (this.hosted && collection === "projects" && record.value) {
             await this.restoreGeneratedImages(record.value as CanvasDocument);
         }
-        await writeDiskJson(this.recordPath(collection, record.key), record);
+        await writeDiskJson(this.recordPath(collection, record.key), record, beforeCommit);
         if (this.hosted && collection === "projects" && record.value === null) {
             await rm(this.recordPath("generatedImages", record.key), { force: true });
             await rm(this.recordPath("videoConnections", record.key), { force: true });
@@ -477,14 +477,14 @@ export class FsStorage {
         return createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
     }
 
-    saveBoardDocument(key: string, document: CanvasDocument, expectedVersion: string, clientId: string) {
+    saveBoardDocument(key: string, document: CanvasDocument, expectedVersion: string, clientId: string, beforeCommit?: () => void) {
         if (document.id !== key) throw new StorageError("STORAGE_INVALID");
         return this.commit(async () => {
             const current = await this.readBoardDocument(key);
             if (!current || current.version !== expectedVersion) return { saved: false as const, version: current?.version };
             const record = await this.replace("projects", {
                 key, value: serializeCanvasDocument({ ...document, updatedAt: nextRecordUpdatedAt(current.document.updatedAt) }),
-            }, clientId);
+            }, clientId, beforeCommit);
             const saved = record.value as CanvasDocument;
             return { saved: true as const, document: saved, version: this.boardDocumentVersion(saved) };
         });

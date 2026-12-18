@@ -7,11 +7,34 @@ export function isHostedGrokVideo(scriptId: string) {
 }
 
 type Grant = { token: string; userId: string | number; expiresAt: number };
-const dataRoute = /^\/api\/(?:canvas\/boards(?:\/|$)|gallery\/images\/|hosted\/me$|(?:storage|assets|storage-inspection)(?:\/|$)|workspace-config$|channels$|archive\/install$)/;
+type HostedBoardPermissions = {
+    boardId: string;
+    role: "owner" | "manager" | "editor" | "viewer";
+    canEdit: boolean;
+    canManage: boolean;
+    canConfigureBilling: boolean;
+    promptDraw: { enabled: boolean; revision: string; maxRisk: number };
+    expiresAt: number;
+};
+let boardPermissions: HostedBoardPermissions | undefined;
+const permissionListeners = new Set<() => void>();
+export function getHostedBoardPermissions() { return boardPermissions; }
+export function subscribeHostedPermissions(listener: () => void) {
+    permissionListeners.add(listener);
+    return () => { permissionListeners.delete(listener); };
+}
+function updateBoardPermissions(next: HostedBoardPermissions | undefined) {
+    boardPermissions = next;
+    for (const listener of permissionListeners) listener();
+}
+const dataRoute = /^\/api\/(?:canvas\/boards(?:\/|$)|gallery\/images\/|hosted\/(?:me|logout)$|(?:storage|assets|storage-inspection)(?:\/|$)|workspace-config$|channels$|archive\/install$)/;
 const modelRoute = /^\/v1(?:beta)?\//;
 let session: { signal: AbortSignal; request: typeof fetch } | undefined;
 
-export function beginHostedSession(dashboardOrigins: readonly string[], onClose: () => void, onBusy?: () => void) {
+export function beginHostedSession(
+    dashboardOrigins: readonly string[], onClose: () => void, onBusy?: () => void,
+    resolveBoardId?: (userId: string, initial: boolean) => string | undefined,
+) {
     if (window.parent === window || !dashboardOrigins.length || dashboardOrigins.some((origin) => new URL(origin).origin !== origin)) {
         throw new Error("CANVAS_PARENT_REQUIRED");
     }
@@ -28,6 +51,7 @@ export function beginHostedSession(dashboardOrigins: readonly string[], onClose:
         if (lifetime.signal.aborted) return;
         nonce = undefined;
         active = undefined;
+        updateBoardPermissions(undefined);
         clearTimeout(renewal);
         clearTimeout(expiry);
         clearTimeout(handshake);
@@ -79,7 +103,14 @@ export function beginHostedSession(dashboardOrigins: readonly string[], onClose:
     async function receive(event: MessageEvent) {
         if (event.source !== window.parent || !dashboardOrigins.includes(event.origin) || lifetime.signal.aborted) return;
         const message = event.data;
-        if (message?.type === "newapi.canvas.logout") { close(); return; }
+        if (message?.type === "newapi.canvas.logout") {
+            if (active) void fetch("/api/hosted/logout", {
+                method: "POST", headers: { "X-Canvas-Session": active.token },
+                credentials: "omit", redirect: "error", keepalive: true,
+            }).catch(() => undefined);
+            close();
+            return;
+        }
         if (message?.type === "newapi.canvas.busy" && nonce && message.nonce === nonce) {
             tryLater(message.retryAfter);
             return;
@@ -93,17 +124,24 @@ export function beginHostedSession(dashboardOrigins: readonly string[], onClose:
             (active && (String(active.userId) !== String(userId) || expiresAt <= active.expiresAt))) { close(); return; }
         const grant = { token, userId, expiresAt };
         try {
-            const response = await requestWithGrant(grant, "/api/hosted/me");
+            const boardId = resolveBoardId?.(String(userId), !active);
+            const response = await requestWithGrant(grant, "/api/hosted/me" + (boardId ? "?board=" + encodeURIComponent(boardId) : ""));
             if (response.status === 429 || response.status >= 500) {
                 await response.body?.cancel();
                 tryLater(Number(response.headers.get("retry-after")));
                 return;
             }
+            if (!response.ok && !(boardId && response.status === 403)) { close(); return; }
             const user = await response.json();
             const remaining = expiresAt * 1000 - Date.now();
-            if (!response.ok || String(user?.userId) !== String(userId) || remaining <= 0) { close(); return; }
+            if (String(user?.userId) !== String(userId) || remaining <= 0) { close(); return; }
+            if (user.boardAccess && (user.boardAccess.boardId !== boardId || user.boardAccess.expiresAt !== expiresAt)) {
+                close();
+                return;
+            }
             lifetime.signal.throwIfAborted();
             active = grant;
+            updateBoardPermissions(user.boardAccess ?? undefined);
             clearTimeout(renewal);
             clearTimeout(expiry);
             renewal = setTimeout(askParent, remaining * 0.8);

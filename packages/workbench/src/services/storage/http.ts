@@ -10,11 +10,11 @@ import { reportStorageError } from "./status";
 import { saveArchivePreferences } from "./browser-archive";
 import { assetLibraryKey } from "@infinite-canvas/shared/sync-records";
 import { openLocalSocket } from "@workbench/lib/local-socket";
-import { fetchHosted, isHostedCanvas } from "@workbench/lib/hosted-session";
+import { fetchHosted, getHostedBoardPermissions, isHostedCanvas, subscribeHostedPermissions } from "@workbench/lib/hosted-session";
 import { boardEndpoint, boardJson, getBoardStatus, initializeBoardImageBaseline, setBoardStatus, type BoardStatus } from "@workbench/lib/shared-boards";
 
 const boardCollections = new Set(["projects", "library", "chats", "images", "previews", "media", "imageRecords", "videoRecords", "audioRecords", "agentRecords"]);
-type BoardDocumentResponse = Pick<BoardStatus, "role" | "canConfigureBilling" | "canManageSharing"> & {
+type BoardDocumentResponse = Pick<BoardStatus, "role" | "canConfigureBilling" | "canManageSharing" | "promptDraw"> & {
     document: CanvasDocument;
     version: string;
 };
@@ -31,7 +31,7 @@ export function createHttpStorage(connect = openLocalSocket, boardId?: string): 
     if (board) initializeBoardImageBaseline((before, after) => {
         if (boardVersion === before) boardVersion = after;
     });
-    const closeSocket = connect(board ? board + "/storage/events" : "/api/storage/events", (type, data) => {
+    const connectEvents = () => connect(board ? board + "/storage/events" : "/api/storage/events", (type, data) => {
         if (type === "ready") return listeners.forEach((callbacks) => callbacks.forEach((listener) => listener(null)));
         const change = data as StorageChange;
         if (change.clientId === clientId) return;
@@ -40,17 +40,38 @@ export function createHttpStorage(connect = openLocalSocket, boardId?: string): 
         if (board) void readBoardDocument().catch(() => undefined);
         else reportStorageError(new StorageError("STORAGE_UNAVAILABLE"));
     });
-    window.addEventListener("pagehide", closeSocket, { once: true });
+    let closeSocket: (() => void) | undefined;
+    function syncEvents() {
+        if (board && getHostedBoardPermissions()?.boardId !== boardId) {
+            closeSocket?.();
+            closeSocket = undefined;
+            return;
+        }
+        closeSocket ??= connectEvents();
+    }
+    syncEvents();
+    const unsubscribe = board ? subscribeHostedPermissions(syncEvents) : undefined;
+    window.addEventListener("pagehide", () => {
+        unsubscribe?.();
+        closeSocket?.();
+    }, { once: true });
 
-    async function readBoardDocument() {
+    async function readBoardDocument(): Promise<CanvasDocument | null> {
+        const access = getHostedBoardPermissions();
+        if (!access || access.boardId !== boardId) return null;
         const response = await fetchHosted(board + "/document");
+        if (access !== getHostedBoardPermissions()) {
+            await response.body?.cancel();
+            return readBoardDocument();
+        }
         if (response.status === 403 || response.status === 404) {
             setBoardStatus({ unavailable: true });
             return null;
         }
         if (!response.ok) throw new StorageError("STORAGE_UNAVAILABLE");
-        const { document, version, role, canConfigureBilling, canManageSharing } = await response.json() as BoardDocumentResponse;
-        setBoardStatus({ role, canConfigureBilling, canManageSharing: canManageSharing === true, unavailable: false });
+        const { document, version, role, canConfigureBilling, canManageSharing, promptDraw } = await response.json() as BoardDocumentResponse;
+        if (access !== getHostedBoardPermissions()) return readBoardDocument();
+        setBoardStatus({ role, canConfigureBilling, canManageSharing: canManageSharing === true, promptDraw, unavailable: false });
         boardVersions.set(document, version);
         return document;
     }
@@ -175,9 +196,11 @@ export function createHttpStorage(connect = openLocalSocket, boardId?: string): 
             if (document) return iterator(document as T, boardId!, 1);
         },
         async setItem<T>(key: string, value: T) {
-            if (key !== boardId || !boardVersion || getBoardStatus().role === "viewer") throw new StorageError("STORAGE_UNAVAILABLE");
+            if (key !== boardId || !boardVersion || !getHostedBoardPermissions()?.canEdit || getBoardStatus().unavailable) throw new StorageError("STORAGE_UNAVAILABLE");
             const document = serializeCanvasDocument(value as CanvasDocument);
             await writeInOrder("projects", async () => {
+                const access = getHostedBoardPermissions();
+                if (!access?.canEdit || access.boardId !== boardId) throw new StorageError("STORAGE_UNAVAILABLE");
                 const response = await fetchHosted(board + "/document", boardJson("PUT", { document, version: boardVersion, clientId }));
                 if (response.status === 409) {
                     const { version } = await response.json();
@@ -188,9 +211,11 @@ export function createHttpStorage(connect = openLocalSocket, boardId?: string): 
                     await readBoardDocument().catch(() => undefined);
                 }
                 if (!response.ok) throw new StorageError("STORAGE_UNAVAILABLE");
-                const { version, role, canConfigureBilling, canManageSharing } = await response.json() as BoardDocumentResponse;
+                const { version, role, canConfigureBilling, canManageSharing, promptDraw } = await response.json() as BoardDocumentResponse;
                 boardVersion = version;
-                setBoardStatus({ role, canConfigureBilling, canManageSharing: canManageSharing === true, conflict: undefined });
+                if (access === getHostedBoardPermissions()) {
+                    setBoardStatus({ role, canConfigureBilling, canManageSharing: canManageSharing === true, promptDraw, conflict: undefined });
+                }
             });
             return value;
         },

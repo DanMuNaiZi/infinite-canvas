@@ -1,7 +1,7 @@
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
-import { constants, mkdirSync, realpathSync } from "node:fs";
+import { constants, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { extname } from "node:path";
 import { open, readdir, readFile, realpath } from "node:fs/promises";
@@ -12,6 +12,7 @@ import { z } from "zod";
 import { channelsSchema, type ModelChannel } from "@infinite-canvas/shared/channels";
 import { StorageError, type StorageChange } from "@infinite-canvas/shared/storage-data";
 import { FsStorage, publicStorageCollections } from "../storage/fs-storage.js";
+import { writeDiskJson } from "../storage/records.js";
 import { hostedAssetBytes, mountStorage } from "./storage.js";
 import { mountWorkspaceConfig } from "./workspace-config.js";
 import { createStaticWeb } from "./web.js";
@@ -57,6 +58,7 @@ const grantResponseSchema = z.object({
     success: z.literal(true),
     data: z.object({ user_id: z.number().int().safe().positive(), origin: z.string(), expires_at: z.number().int().safe() }),
 });
+const grantRevocationsSchema = z.record(z.string().regex(/^(?:grant|session):[a-f0-9]{64}$/), z.number().int().safe().positive());
 
 function httpOrigin(value: string) {
     const url = new URL(value);
@@ -485,14 +487,61 @@ export function createHostedCanvasApp(options: HostedOptions) {
         await boards?.close();
     })();
 
-    // Share only checks already in flight. A later request always observes revocation.
+    // Identity and permissions are bounded by the verified gateway Grant lifetime.
     const verifying = new Map<string, ReturnType<typeof verifyGrant>>();
+    const verified = new Map<string, NonNullable<Awaited<ReturnType<typeof verifyGrant>>>>();
+    const revocationsFile = path.join(dataDir, "grant-revocations.json");
+    let revoked = new Map<string, number>();
+    try {
+        const stored = grantRevocationsSchema.parse(JSON.parse(readFileSync(revocationsFile, "utf8")));
+        for (const [key, expiresAt] of Object.entries(stored)) {
+            if (expiresAt * 1000 > Date.now()) revoked.set(key, expiresAt);
+        }
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    let revocationWrites: Promise<void> = Promise.resolve();
+    function isRevoked(key: string | undefined) {
+        const expiresAt = key && revoked.get(key);
+        return Boolean(expiresAt && expiresAt * 1000 > Date.now());
+    }
+    function revokeGrant(tokenKey: string, session: NonNullable<Awaited<ReturnType<typeof verifyGrant>>>) {
+        const written = revocationWrites.then(async () => {
+            const previous = revoked;
+            const now = Date.now();
+            revoked = new Map([...previous].filter(([, expiresAt]) => expiresAt * 1000 > now));
+            revoked.set(tokenKey, session.expires_at);
+            if (session.sessionKey) {
+                const expiresAt = session.expires_at + session.grantLifetime;
+                revoked.set(session.sessionKey, Math.max(revoked.get(session.sessionKey) ?? 0, expiresAt));
+            }
+            try {
+                await writeDiskJson(revocationsFile, Object.fromEntries(revoked));
+            } catch (error) {
+                revoked = previous;
+                throw error;
+            }
+        });
+        revocationWrites = written.catch(() => undefined);
+        return written;
+    }
     function introspect(grant: string, signal: AbortSignal, ip: string) {
         signal.throwIfAborted();
-        const key = ip + "\n" + grant;
+        const tokenKey = "grant:" + createHash("sha256").update(grant).digest("hex");
+        if (isRevoked(tokenKey)) return Promise.resolve(null);
+        for (const [key, session] of verified) {
+            if (session.expires_at * 1000 <= Date.now()) verified.delete(key);
+        }
+        const key = createHash("sha256").update(ip + "\n" + grant).digest("hex");
+        const cached = verified.get(key);
+        if (cached) return Promise.resolve(isRevoked(cached.sessionKey) ? null : cached);
         const pending = verifying.get(key);
         if (pending) return pending;
-        const result = verifyGrant(grant, ip).finally(() => verifying.delete(key));
+        const result = verifyGrant(grant, ip).then((session) => {
+            if (isRevoked(tokenKey) || isRevoked(session?.sessionKey)) return null;
+            if (session) verified.set(key, session);
+            return session;
+        }).finally(() => verifying.delete(key));
         verifying.set(key, result);
         return result;
     }
@@ -509,7 +558,25 @@ export function createHostedCanvasApp(options: HostedOptions) {
         }
         const parsed = grantResponseSchema.safeParse(await response.json());
         if (!parsed.success || parsed.data.data.origin !== canvasOrigin || parsed.data.data.expires_at * 1000 <= Date.now()) return null;
-        return parsed.data.data;
+        const identity = parsed.data.data;
+        let sessionKey: string | undefined;
+        let grantLifetime = 0;
+        // Decode only after the gateway has authenticated this exact token.
+        // The binding joins refreshed Grants for logout, never grants authority.
+        if (grant.startsWith("canvas_grant_")) {
+            try {
+                const claims = z.object({
+                    sid: z.string().min(1), sub: z.literal(String(identity.user_id)),
+                    exp: z.literal(identity.expires_at), iat: z.number().int(),
+                    token_use: z.literal("canvas_grant"),
+                }).parse(JSON.parse(Buffer.from(grant.slice("canvas_grant_".length).split(".")[1], "base64url").toString("utf8")));
+                sessionKey = "session:" + createHash("sha256").update(identity.user_id + "\n" + claims.sid).digest("hex");
+                grantLifetime = Math.max(0, claims.exp - claims.iat);
+            } catch {
+                return null;
+            }
+        }
+        return { ...identity, sessionKey, grantLifetime };
     }
 
     async function acquire(userId: number) {
@@ -557,11 +624,10 @@ export function createHostedCanvasApp(options: HostedOptions) {
             checking = true;
             try {
                 while (pending !== undefined && !signal.aborted && !res.writableEnded) {
+                    const session = await introspect(grant, signal, ip);
+                    if (!session || session.user_id !== userId) return void res.end();
                     if (stillAllowed) {
                         if (!await stillAllowed()) return void res.end();
-                    } else {
-                        const session = await introspect(grant, signal, ip);
-                        if (!session || session.user_id !== userId) return void res.end();
                     }
                     const change = pending;
                     pending = undefined;
@@ -579,7 +645,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
         // Recheck board permissions during idle streams as well as before each event.
         const permissionCheck = stillAllowed && setInterval(() => {
             if (res.writableEnded) return;
-            void stillAllowed().then((allowed) => {
+            void introspect(grant, signal, ip).then(session => session?.user_id === userId && stillAllowed()).then((allowed) => {
                 if (!allowed && !res.writableEnded) res.end();
             }).catch(() => { if (!res.writableEnded) res.end(); });
         }, 15000);
@@ -638,7 +704,8 @@ export function createHostedCanvasApp(options: HostedOptions) {
         const galleryRequest = galleryRoute.test(pathname);
         const boardRequest = /^\/api\/canvas\/boards(?:\/|$)/.test(pathname);
         const identity = pathname === "/api/hosted/me" && req.method === "GET";
-        if (!identity && !storage && !galleryRequest && !model && !boardRequest) return next();
+        const logout = pathname === "/api/hosted/logout" && req.method === "POST";
+        if (!identity && !logout && !storage && !galleryRequest && !model && !boardRequest) return next();
         if (boardRequest && !boards) return void res.sendStatus(404);
         if (shutdown.signal.aborted) return void res.sendStatus(503);
         const origin = req.get("origin");
@@ -661,12 +728,31 @@ export function createHostedCanvasApp(options: HostedOptions) {
             const session = await introspect(grant, signal, ip);
             if (signal.aborted) return;
             if (!session) return void invalid();
+            const tokenKey = "grant:" + createHash("sha256").update(grant).digest("hex");
+            const assertSession = () => {
+                signal.throwIfAborted();
+                if (isRevoked(tokenKey) || isRevoked(session.sessionKey) || session.expires_at * 1000 <= Date.now()) {
+                    throw Object.assign(new Error("Canvas Grant expired or revoked."), { status: 401 });
+                }
+            };
+            assertSession();
+            if (logout) {
+                await revokeGrant(tokenKey, session);
+                return void res.sendStatus(204);
+            }
             userId = session.user_id;
-            if (identity) return void res.json({ userId });
+            if (identity) {
+                const boardId = req.query.board;
+                if (boardId === undefined) return void res.json({ userId });
+                if (typeof boardId !== "string" || !/^[\w-]{1,128}$/.test(boardId) || !boards) return void res.sendStatus(400);
+                const boardAccess = await boards.permissions({ userId, grant, ip, signal, expiresAt: session.expires_at, assertSession }, boardId);
+                if (!boardAccess) return void res.status(403).json({ userId, boardAccess: null });
+                return void res.json({ userId, boardAccess });
+            }
             if (boardRequest && boards) {
                 const actorId = userId;
                 await boards.handle(req, res, {
-                    userId: actorId, grant, ip, signal,
+                    userId: actorId, grant, ip, signal, expiresAt: session.expires_at, assertSession,
                     privateStorage: async () => {
                         lease ??= await acquire(actorId);
                         return (await lease.account).storage;
@@ -741,6 +827,7 @@ export function createHostedCanvasApp(options: HostedOptions) {
             return void res.status(400).json({ error: { code: error.code, message: error.message } });
         }
         const status = (error as { status?: number })?.status;
+        if (status === 401) return void res.set("X-Canvas-Session-Invalid", "1").sendStatus(401);
         if (status === 403) return void res.status(403).json({ error: { code: "BOARD_ACCESS_DENIED" } });
         if (status === 429) {
             const seconds = (error as { retryAfter?: string }).retryAfter;

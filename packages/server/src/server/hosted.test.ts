@@ -1,11 +1,60 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readdirSync } from "node:fs";
+import { mkdtemp, mkdir, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { createServer, type RequestListener, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { decodeArchiveInstall, encodeArchiveInstall } from "@infinite-canvas/shared/work-archive";
 import { createHostedCanvasApp } from "./hosted.js";
+import { FsStorage } from "../storage/fs-storage.js";
+import builtinSource from "./character_gacha.json" with { type: "json" };
+import { PromptDrawRepository } from "../storage/prompt-draw.js";
+
+test("prompt draw catalog checks authorization after staging and preserves the active revision", async (t) => {
+    const root = await mkdtemp(path.join(tmpdir(), "canvas-prompt-draw-commit-"));
+    const repository = new PromptDrawRepository(root);
+    const boardId = "draw-commit-check";
+    const versionId = "a".repeat(64);
+    const initial = {
+        config: {
+            revision: "00000000-0000-4000-8000-000000000000",
+            enabled: true,
+            maxRisk: 2,
+            activeVersion: versionId,
+            disabledVersions: [],
+        },
+        versions: [{
+            id: versionId, packId: "fixture", name: "Fixture", version: "1",
+            cardCount: 1, slotCount: 1, builtin: true, importedAt: null, importedBy: null,
+        }],
+    };
+    t.after(() => rm(root, { recursive: true, force: true }));
+
+    const active = await repository.commit(boardId, initial.config.revision, initial, catalog => catalog, () => {});
+    const catalogDirectory = path.join(root, "prompt-draw", "boards", boardId);
+    await assert.rejects(repository.commit(boardId, active.config.revision, initial, catalog => ({
+        ...catalog, config: { ...catalog.config, enabled: false },
+    }), () => {
+        const staged = readdirSync(catalogDirectory).filter(name => name.endsWith(".tmp"));
+        assert.equal(staged.length, 1);
+        throw Object.assign(new Error("Canvas Grant expired or revoked."), { status: 401 });
+    }), /expired or revoked/);
+
+    const unchanged = await repository.readCatalog(boardId);
+    assert.equal(unchanged?.config.revision, active.config.revision);
+    assert.equal(unchanged?.config.enabled, true);
+    assert.deepEqual(readdirSync(catalogDirectory).filter(name => name.endsWith(".tmp")), []);
+
+    const pack = { schema: "pw.pack.v1", id: "repair-fixture", cards: ["one"] };
+    const packId = createHash("sha256").update(JSON.stringify(pack)).digest("hex");
+    const packFile = path.join(root, "prompt-draw", "versions", packId + ".json");
+    await repository.storeVersion(packId, pack);
+    await writeFile(packFile, "{");
+    await repository.storeVersion(packId, pack);
+    assert.deepEqual(JSON.parse(await readFile(packFile, "utf8")), pack);
+});
 
 const canvasOrigin = "https://canvas.example.test";
 const dashboardOrigin = "https://dashboard.example.test";
@@ -34,7 +83,12 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     await writeFile(path.join(webRoot, "index.html"), "canvas web");
     await mkdir(path.join(webRoot, "assets"));
     await writeFile(path.join(webRoot, "assets", "workbench-aB12_xZ9.js"), "/* public application code */");
-    const issuedFormat = "canvas_grant_header.payload.signature";
+    const issuedExpiresAt = Math.floor(Date.now() / 1000) + 60;
+    const issuedHeader = Buffer.from(JSON.stringify({ alg: "HS256", typ: "canvas-grant+jwt" })).toString("base64url");
+    const issuedPayload = Buffer.from(JSON.stringify({
+        sub: "7", sid: "issued-format-session", exp: issuedExpiresAt, iat: issuedExpiresAt - 60, token_use: "canvas_grant",
+    })).toString("base64url");
+    const issuedFormat = "canvas_grant_" + issuedHeader + "." + issuedPayload + ".fixture-signature";
     const ingressSecret = "canvas-test-ingress-only-12345678901234567890";
     const grants = new Map<string, number>([["alice", 7], ["alice-second", 7], ["bob", 22], ["expired", 22], [issuedFormat, 7]]);
     let upstreamStream: ServerResponse | undefined;
@@ -51,7 +105,7 @@ test("hosted Canvas isolates account data and relays models using its own grant"
             return void res.setHeader("content-type", "application/json").end(JSON.stringify({
                 success: true,
                 data: { user_id: grants.get(grant), origin: canvasOrigin,
-                    expires_at: Math.floor(Date.now() / 1000) + (grant === "expired" ? -1 : 60) },
+                    expires_at: grant === issuedFormat ? issuedExpiresAt : Math.floor(Date.now() / 1000) + (grant === "expired" ? -1 : 60) },
             }));
         }
         if (req.url === "/v1/images/generations" && req.method === "POST") {
@@ -298,9 +352,13 @@ test("hosted Canvas isolates account data and relays models using its own grant"
     const revokedEvents = (await call("/api/storage/events", "alice")).body!.getReader();
     assert.match(new TextDecoder().decode((await revokedEvents.read()).value), /"type":"ready"/);
     grants.delete("alice");
+    assert.equal((await call(media, "alice")).status, 200, "a verified Grant stays valid until its bounded expiry");
+    const realDateNow = Date.now;
+    t.mock.method(Date, "now", () => realDateNow() + 120000);
     assert.equal((await call(media, "alice")).status, 401);
     assert.equal((await call("/api/storage/preferences/same", "alice-second", jsonInit("PUT", { value: "changed", clientId: "second-device" }))).status, 200);
     assert.equal((await revokedEvents.read()).done, true);
+    t.mock.restoreAll();
     await first.close();
     const restarted = await open();
     assert.equal(await (await restarted.call(media, "alice-second")).text(), "alice media");
@@ -371,9 +429,14 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
     let ownGrantChecks = 0;
     let ownerImageGrants: { userId: number; expiresAt: number; enabled: boolean }[] = [];
     let imageError: { hasRequestId?: boolean; loseAccess?: boolean } | undefined;
+    let ownerGrant = "owner";
+    let readerGrant = "reader";
+    let grantRevision = 0;
+    const grantFor = (session: string) => session === "owner" ? ownerGrant : session === "reader" ? readerGrant : session;
     const missingBoard = { success: false, code: "CANVAS_NOT_FOUND", error: { code: "CANVAS_NOT_FOUND", message: "CANVAS_NOT_FOUND" } };
     const gateway = await listen(async (req, res) => {
-        const userId = req.headers.authorization === "Bearer owner" ? 7 : req.headers.authorization === "Bearer reader" ? 22 : 0;
+        const bearer = String(req.headers.authorization ?? "");
+        const userId = /^Bearer owner(?:-\d+)?$/.test(bearer) ? 7 : /^Bearer reader(?:-\d+)?$/.test(bearer) ? 22 : 0;
         const reply = (status: number, data: unknown) => res.writeHead(status, { "Content-Type": "application/json" })
             .end(JSON.stringify(status < 400 ? { success: true, data } : { success: false, code: "BOARD_NOT_FOUND" }));
         if (!userId) return void reply(401, null);
@@ -422,6 +485,7 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
             return void replyBoard(userId === 7 ? [board] : []);
         }
         if (action === "grant.self") {
+            if (userId === 7 && !ownerCanResolve) return void reply(404, null);
             ownGrantChecks++;
             return void reply(200, { members: [], grants: userId === 22 ? [viewerGrant] : ownerImageGrants, packageRemaining: 8000 });
         }
@@ -447,7 +511,7 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
         await rm(root, { recursive: true, force: true });
     });
     const call = (url: string, session: string, method = "GET", value?: unknown) => fetch(http.base + url, {
-        method, headers: { "X-Canvas-Session": session, ...(value !== undefined && { "Content-Type": "application/json" }) },
+        method, headers: { "X-Canvas-Session": grantFor(session), ...(value !== undefined && { "Content-Type": "application/json" }) },
         ...(value !== undefined && { body: JSON.stringify(value) }),
     });
     const stamp = new Date().toISOString();
@@ -499,6 +563,7 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
     assert.ok(ownerStream);
     assert.match(new TextDecoder().decode((await ownerStream.read()).value), /"type":"ready"/);
     ownerCanManage = false;
+    ownerGrant = "owner-" + ++grantRevision;
     assert.equal((await (await call(boardPath, "owner")).json()).data.canManageSharing, false);
     assert.equal((await call(boardPath + "/acl", "owner")).status, 403);
     assert.equal((await call(boardPath + "/acl", "owner", "PUT", { subjectKind: "user", subject: "22", role: "editor" })).status, 403);
@@ -506,8 +571,9 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
     const save = await call(boardPath + "/document", "owner", "PUT", { document: { ...first.document, title: "Updated" }, version: first.version, clientId: "owner" });
     assert.equal(save.status, 200);
     assert.equal((await save.json()).canManageSharing, false);
-    assert.equal((await ownerStream.read()).done, true);
+    await ownerStream.cancel();
     ownerCanManage = true;
+    ownerGrant = "owner-" + ++grantRevision;
     assert.equal((await (await call(boardPath, "reader")).json()).data.title, "Updated");
     assert.equal((await (await call("/api/canvas/boards", "owner")).json()).data[0].title, "Updated");
     const conflict = await call(boardPath + "/document", "owner", "PUT", { document: first.document, version: first.version, clientId: "owner" });
@@ -518,7 +584,7 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
     assert.equal((await call(boardPath + "/assets/images/private-image", "reader")).status, 404);
     const generate = (session: string) => fetch(http.base + boardPath + "/v1/images/generations", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "Idempotency-Key": requestId, "X-Canvas-Session": session,
+        headers: { "Content-Type": "application/json", "Idempotency-Key": requestId, "X-Canvas-Session": grantFor(session),
             "X-Canvas-Image-Target": JSON.stringify([boardId, "target", "slot"]) },
         body: JSON.stringify({ prompt: "fixture" }),
     });
@@ -588,14 +654,342 @@ test("shared boards apply gateway permissions and preserve overlapping edits and
     assert.deepEqual((await (await call(boardPath + "/generations", "reader")).json()).data, []);
     assert.equal((await call(boardPath + "/generations/" + requestId, "reader")).status, 404);
     viewer = false;
+    readerGrant = "reader-" + ++grantRevision;
     assert.equal((await call(boardPath + "/document", "owner", "PUT", { document: latest.document, version: latest.version, clientId: "owner" })).status, 200);
-    let closed = false;
-    while (!closed) {
-        const message = await stream.read();
-        closed = message.done;
-    }
+    await stream.cancel();
     assert.equal((await call(boardPath + "/document", "reader")).status, 404);
     assert.equal((await call(asset, "reader")).status, 404);
     assert.equal((await call(modelsPath, "reader")).status, 404);
     assert.equal(modelCalls, 2);
+});
+
+test("prompt draw uses bounded board permissions, isolates versions and rejects expired or revoked writes", async (t) => {
+    const root = await mkdtemp(path.join(tmpdir(), "canvas-prompt-draw-"));
+    const webRoot = path.join(root, "web");
+    const dataDir = path.join(root, "data");
+    const internalSecret = "prompt-draw-internal-secret-12345678901234567890";
+    const ingressSecret = "prompt-draw-ingress-secret-12345678901234567890";
+    const boardId = "prompt-shared";
+    const boardPath = "/api/canvas/boards/" + boardId;
+    const accounts: Record<string, { id: number; role: "owner" | "manager" | "editor" | "viewer" | null; manage: boolean; expiresAt?: number }> = {
+        root: { id: 1, role: "owner", manage: true },
+        refreshed: { id: 1, role: "viewer", manage: false },
+        manager: { id: 2, role: "manager", manage: true },
+        editor: { id: 3, role: "editor", manage: false },
+        viewer: { id: 4, role: "viewer", manage: false },
+        outsider: { id: 5, role: null, manage: false },
+        unprivileged: { id: 6, role: "manager", manage: false },
+        expired: { id: 7, role: "owner", manage: true },
+        expiring: { id: 8, role: "owner", manage: true },
+        logout: { id: 9, role: "owner", manage: true },
+        "logout-write": { id: 10, role: "owner", manage: true },
+        "verify-expiring": { id: 11, role: "owner", manage: true },
+        "context-expiring": { id: 12, role: "owner", manage: true },
+    };
+    const introspections = new Map<string, number>();
+    const resolutions = new Map<string, number>();
+    let denied: { ready: () => void; release: Promise<void> } | undefined;
+    await mkdir(webRoot);
+    const boardStorage = await FsStorage.open(path.join(dataDir, "boards", boardId), true);
+    const stamp = new Date().toISOString();
+    await boardStorage.save("projects", boardId, {
+        schemaVersion: 1, id: boardId, title: "Shared prompt work", createdAt: stamp, updatedAt: stamp, nodes: [], connections: [],
+    }, "fixture");
+    await boardStorage.close();
+    const gateway = await listen(async (req, res) => {
+        const grant = String(req.headers.authorization ?? "").slice("Bearer ".length);
+        const actor = accounts[grant];
+        const reply = (status: number, value: unknown) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(value));
+        if (!actor) return void reply(401, {});
+        if (req.url === "/api/canvas/introspect") {
+            introspections.set(grant, (introspections.get(grant) ?? 0) + 1);
+            return void reply(200, { success: true, data: {
+                user_id: actor.id, origin: canvasOrigin,
+                expires_at: actor.expiresAt ?? Math.floor(Date.now() / 1000) + (grant === "expired" ? -1 : 60),
+            } });
+        }
+        assert.equal(req.headers["x-canvas-internal-secret"], internalSecret);
+        let text = "";
+        for await (const chunk of req) text += chunk;
+        const body = JSON.parse(text);
+        assert.equal(body.action, "resolve");
+        resolutions.set(grant, (resolutions.get(grant) ?? 0) + 1);
+        if (grant === "outsider" && denied) { denied.ready(); await denied.release; }
+        if (!actor.role || body.id !== boardId) return void reply(404, { error: { code: "CANVAS_NOT_FOUND" } });
+        reply(200, { success: true, canManageSharing: actor.manage, data: {
+            id: boardId, ownerId: 1, sourceProjectId: "private", title: "Shared prompt work", role: actor.role, billingEnabled: false, active: true,
+        } });
+    });
+    const open = () => createHostedCanvasApp({
+        dataDir, webRoot, canvasOrigin, dashboardOrigin, newApiOrigin: gateway.base, internalSecret, ingressSecret,
+    });
+    let hosted = open();
+    let http = await listen(hosted.app);
+    t.after(async () => {
+        await hosted.close();
+        await http.close();
+        await gateway.close();
+        await rm(root, { recursive: true, force: true });
+    });
+    const call = (route: string, grant: string, method = "GET", value?: unknown, ip?: string) => fetch(http.base + route, {
+        method, headers: {
+            "X-Canvas-Session": grant, ...(value !== undefined && { "Content-Type": "application/json" }),
+            ...(ip && { "X-Site-Ingress": ingressSecret, "X-Real-IP": ip }),
+        }, ...(value !== undefined && { body: JSON.stringify(value) }),
+    });
+    for (const [grant, role, canEdit, canManage] of [
+        ["root", "owner", true, true], ["manager", "manager", true, true],
+        ["editor", "editor", true, false], ["viewer", "viewer", false, false], ["unprivileged", "manager", true, false],
+    ] as const) {
+        const response = await call("/api/hosted/me?board=" + boardId, grant);
+        assert.equal(response.status, 200);
+        const identity = await response.json();
+        assert.deepEqual(identity.boardAccess, {
+            boardId, role, canEdit, canManage, canConfigureBilling: false, expiresAt: identity.boardAccess.expiresAt,
+            promptDraw: { enabled: true, maxRisk: 2, revision: "00000000-0000-4000-8000-000000000000" },
+        });
+    }
+    const snapshot = await (await call(boardPath + "/document", "viewer")).json();
+    assert.equal((await call(boardPath + "/document", "viewer", "PUT", {
+        document: snapshot.document, version: snapshot.version, clientId: "viewer",
+    })).status, 403);
+    const catalog = (await (await call(boardPath + "/prompt-draw/catalog", "root")).json()).data;
+    assert.equal(catalog.versions[0].cardCount, 1841);
+    assert.equal(catalog.versions[0].slotCount, 70);
+    for (const grant of ["viewer", "editor", "unprivileged"]) {
+        assert.equal((await call(boardPath + "/prompt-draw/catalog", grant, "PUT", { ...catalog.config, enabled: false })).status, 403);
+        assert.equal((await call(boardPath + "/prompt-draw/versions", grant, "POST", { revision: catalog.config.revision, pack: {} })).status, 403);
+    }
+    const beforeDraw = { introspection: introspections.get("editor"), resolution: resolutions.get("editor") };
+    const available = (await (await call(boardPath + "/prompt-draw", "editor")).json()).data;
+    assert.equal(available.maxRisk, 2);
+    assert.ok(available.pack.hotlist.every((card: { risk: number }) => card.risk <= 2));
+    for (let index = 0; index < 3; index++) {
+        const response = await call(boardPath + "/prompt-draw", "editor");
+        assert.equal(response.status, 200);
+        await response.arrayBuffer();
+    }
+    assert.equal(introspections.get("editor"), beforeDraw.introspection);
+    assert.equal(resolutions.get("editor"), beforeDraw.resolution);
+    const disabled = await call(boardPath + "/prompt-draw/catalog", "manager", "PUT", { ...catalog.config, enabled: false });
+    assert.equal(disabled.status, 200);
+    assert.equal((await call(boardPath + "/prompt-draw/catalog", "manager", "PUT", catalog.config)).status, 409);
+    assert.equal((await call(boardPath + "/prompt-draw", "viewer")).status, 403);
+    const disabledConfig = (await disabled.json()).data.config;
+    assert.equal((await (await call(boardPath + "/document", "viewer")).json()).promptDraw.enabled, false);
+    const refreshed = await (await call("/api/hosted/me?board=" + boardId, "refreshed")).json();
+    assert.equal(refreshed.boardAccess.promptDraw.enabled, false);
+    assert.equal(refreshed.boardAccess.canManage, false);
+    const enabled = await call(boardPath + "/prompt-draw/catalog", "manager", "PUT", { ...disabledConfig, enabled: true });
+    const enabledConfig = (await enabled.json()).data.config;
+    const imported = await call(boardPath + "/prompt-draw/versions", "manager", "POST", {
+        revision: enabledConfig.revision, pack: { ...available.pack, version: "fixture-import" },
+    });
+    assert.equal(imported.status, 200);
+    const importedCatalog = (await imported.json()).data;
+    assert.equal(importedCatalog.versions.length, 2);
+    const importedId = importedCatalog.versions[1].id;
+    const activate = await call(boardPath + "/prompt-draw/catalog", "manager", "PUT", {
+        ...importedCatalog.config, activeVersion: importedId, maxRisk: 1,
+    });
+    assert.equal(activate.status, 200);
+    const active = (await activate.json()).data.config;
+    const switched = (await (await call(boardPath + "/prompt-draw", "viewer")).json()).data;
+    assert.equal(switched.pack.version, "fixture-import");
+    assert.equal(switched.maxRisk, 1);
+    assert.ok(switched.pack.hotlist.every((card: { risk: number }) => card.risk <= 1));
+    assert.equal((await call(boardPath + "/prompt-draw/catalog", "manager", "PUT", {
+        ...active, disabledVersions: [importedId],
+    })).status, 400);
+    const restore = await call(boardPath + "/prompt-draw/catalog", "manager", "PUT", {
+        ...active, activeVersion: catalog.config.activeVersion, disabledVersions: [importedId], maxRisk: 2,
+    });
+    assert.equal(restore.status, 200);
+    const restoredConfig = (await restore.json()).data.config;
+    assert.equal((await (await call(boardPath + "/prompt-draw", "viewer")).json()).data.pack.version, available.pack.version);
+    const legacyPack = structuredClone(builtinSource);
+    const ageCards = legacyPack.hotlist.filter(card => card.tags.includes("x:identity-age"));
+    assert.equal(ageCards.length, 11);
+    for (const card of ageCards) {
+        delete card.minAge;
+        if (card.id === "age-01") card.zh = "青春少女感（18–20）";
+        if (card.id === "age-07") Object.assign(card, { zh: "清秀少年", en: "delicate pretty young man" });
+        if (card.id === "age-11") Object.assign(card, { zh: "雌雄莫辨中性", en: "androgynous, gender-ambiguous beauty" });
+    }
+    const reimport = await call(boardPath + "/prompt-draw/versions", "manager", "POST", {
+        revision: restoredConfig.revision, pack: legacyPack,
+    });
+    assert.equal(reimport.status, 200);
+    const merged = (await reimport.json()).data;
+    assert.deepEqual(merged.versions, importedCatalog.versions);
+    ageCards[0].zh = "custom age option";
+    assert.equal((await call(boardPath + "/prompt-draw/versions", "manager", "POST", {
+        revision: merged.config.revision, pack: legacyPack,
+    })).status, 400);
+    const invalidAgePack = structuredClone(available.pack);
+    delete invalidAgePack.hotlist.find((card: { tags: string[] }) => card.tags.includes("x:identity-age")).minAge;
+    assert.equal((await call(boardPath + "/prompt-draw/versions", "manager", "POST", {
+        revision: merged.config.revision, pack: invalidAgePack,
+    })).status, 400);
+    assert.equal((await call(boardPath + "/prompt-draw/versions", "manager", "POST", {
+        revision: merged.config.revision, pack: {},
+    })).status, 400);
+    assert.equal((await call("/api/canvas/boards/other-board/prompt-draw", "root")).status, 404);
+    assert.equal((await call("/api/hosted/me?board=" + boardId, "refreshed")).status, 200);
+    assert.equal((await call(boardPath + "/prompt-draw/catalog", "refreshed")).status, 403);
+    assert.equal((await call(boardPath + "/prompt-draw", "expired")).headers.get("X-Canvas-Session-Invalid"), "1");
+
+    await call("/api/hosted/me", "outsider");
+    let releaseDenied!: () => void;
+    let sawDenied!: () => void;
+    const deniedReady = new Promise<void>(resolve => { sawDenied = resolve; });
+    denied = { ready: sawDenied, release: new Promise<void>(resolve => { releaseDenied = resolve; }) };
+    const controller = new AbortController();
+    const disconnected = fetch(http.base + boardPath + "/prompt-draw", {
+        headers: { "X-Canvas-Session": "outsider" }, signal: controller.signal,
+    }).catch(error => error);
+    await deniedReady;
+    const stillConnected = [
+        call(boardPath + "/prompt-draw/catalog", "outsider"),
+        call(boardPath + "/prompt-draw", "outsider"),
+    ];
+    await new Promise<void>(resolve => setImmediate(() => setImmediate(resolve)));
+    controller.abort();
+    releaseDenied();
+    await disconnected;
+    assert.deepEqual((await Promise.all(stillConnected)).map(response => response.status), [404, 404]);
+    denied = undefined;
+    assert.equal((await call("/api/hosted/me?board=" + boardId, "outsider")).status, 403);
+    assert.equal((await call(boardPath + "/document", "outsider")).status, 404);
+    assert.equal(resolutions.get("outsider"), 1, "a denied board is resolved once per Grant");
+    accounts["new-member"] = { ...accounts.outsider, role: "viewer" };
+    assert.equal((await call(boardPath + "/document", "new-member")).status, 200);
+
+    await call("/api/hosted/me", "logout", "GET", undefined, "203.0.113.1");
+    let verificationReady!: () => void;
+    let releaseVerification!: () => void;
+    const verifying = new Promise<void>(resolve => { verificationReady = resolve; });
+    const verificationGate = new Promise<void>(resolve => { releaseVerification = resolve; });
+    const originalFetch = globalThis.fetch;
+    t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const response = await originalFetch(input, init);
+        const headers = new Headers(init?.headers);
+        if (input === gateway.base + "/api/canvas/introspect"
+            && headers.get("authorization") === "Bearer logout" && headers.get("x-real-ip") === "203.0.113.2") {
+            verificationReady();
+            await verificationGate;
+        }
+        return response;
+    });
+    const pendingVerification = call("/api/hosted/me", "logout", "GET", undefined, "203.0.113.2");
+    await verifying;
+    const blockedRevocations = path.join(dataDir, "grant-revocations.json");
+    await mkdir(blockedRevocations);
+    assert.equal((await call("/api/hosted/logout", "logout", "POST", undefined, "203.0.113.1")).status, 503);
+    await rmdir(blockedRevocations);
+    assert.equal((await call("/api/hosted/logout", "logout", "POST", undefined, "203.0.113.1")).status, 204);
+    releaseVerification();
+    assert.equal((await pendingVerification).status, 401);
+    const verificationCount = introspections.get("logout");
+    assert.equal((await call(boardPath + "/prompt-draw", "logout", "GET", undefined, "203.0.113.3")).status, 401);
+    assert.equal(introspections.get("logout"), verificationCount);
+    t.mock.restoreAll();
+
+    const beforeLogoutWrite = (await (await call(boardPath + "/prompt-draw/catalog", "logout-write")).json()).data;
+    const loggedOutEvents = (await call(boardPath + "/storage/events", "logout-write")).body!.getReader();
+    assert.match(new TextDecoder().decode((await loggedOutEvents.read()).value), /"type":"ready"/);
+    let writingReady!: () => void;
+    let releaseWriting!: () => void;
+    const writing = new Promise<void>(resolve => { writingReady = resolve; });
+    const writingGate = new Promise<void>(resolve => { releaseWriting = resolve; });
+    const originalCommit = PromptDrawRepository.prototype.commit;
+    t.mock.method(PromptDrawRepository.prototype, "commit", async function (this: PromptDrawRepository, ...args: Parameters<typeof originalCommit>) {
+        writingReady();
+        await writingGate;
+        return originalCommit.apply(this, args);
+    });
+    const pendingWrite = call(boardPath + "/prompt-draw/catalog", "logout-write", "PUT", { ...beforeLogoutWrite.config, enabled: false });
+    await writing;
+    assert.equal((await call("/api/hosted/logout", "logout-write", "POST")).status, 204);
+    releaseWriting();
+    assert.equal((await pendingWrite).status, 401);
+    t.mock.restoreAll();
+    assert.equal((await (await call(boardPath + "/prompt-draw/catalog", "root")).json()).data.config.revision, beforeLogoutWrite.config.revision);
+    const beforeEvent = await (await call(boardPath + "/document", "root")).json();
+    assert.equal((await call(boardPath + "/document", "root", "PUT", {
+        document: { ...beforeEvent.document, title: "After logout" }, version: beforeEvent.version, clientId: "root",
+    })).status, 200);
+    assert.equal((await loggedOutEvents.read()).done, true);
+
+    const sessionExpiry = Math.floor(Date.now() / 1000) + 60;
+    const sessionGrant = (userId: number, sessionId: string, tokenId: string) => {
+        const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "canvas-grant+jwt" })).toString("base64url");
+        const payload = Buffer.from(JSON.stringify({
+            sub: String(userId), sid: sessionId, jti: tokenId, iat: sessionExpiry - 60, exp: sessionExpiry,
+            token_use: "canvas_grant", iss: "new-api", aud: ["new-api-dashboard"], uv: 1, sv: 1,
+        })).toString("base64url");
+        return "canvas_grant_" + header + "." + payload + ".fixture-signature";
+    };
+    const oldSessionGrant = sessionGrant(13, "session-a", "before-refresh");
+    const newSessionGrant = sessionGrant(13, "session-a", "after-refresh");
+    const unseenSessionGrant = sessionGrant(13, "session-a", "unseen");
+    const otherSessionGrant = sessionGrant(13, "session-b", "other-login");
+    const otherUserGrant = sessionGrant(14, "session-a", "other-user");
+    const tamperedSessionGrant = sessionGrant(13, "session-b", "before-refresh");
+    for (const grant of [oldSessionGrant, newSessionGrant, unseenSessionGrant, otherSessionGrant, otherUserGrant]) {
+        accounts[grant] = { id: grant === otherUserGrant ? 14 : 13, role: "owner", manage: true, expiresAt: sessionExpiry };
+    }
+    for (const grant of [oldSessionGrant, newSessionGrant, otherSessionGrant, otherUserGrant]) {
+        assert.equal((await call("/api/hosted/me", grant)).status, 200);
+    }
+    assert.equal((await call("/api/hosted/logout", tamperedSessionGrant, "POST")).status, 401);
+    assert.equal((await call("/api/hosted/me", otherSessionGrant)).status, 200);
+    assert.equal((await call("/api/hosted/logout", newSessionGrant, "POST")).status, 204);
+    for (const grant of [oldSessionGrant, newSessionGrant, unseenSessionGrant]) {
+        assert.equal((await call(boardPath + "/prompt-draw", grant)).status, 401);
+    }
+    for (const grant of [otherSessionGrant, otherUserGrant]) {
+        assert.equal((await call(boardPath + "/prompt-draw", grant)).status, 200);
+    }
+
+    const beforeExpiry = await (await call(boardPath + "/document", "expiring")).json();
+    const originalSave = FsStorage.prototype.saveBoardDocument;
+    const realDateNow = Date.now;
+    t.mock.method(FsStorage.prototype, "saveBoardDocument", function (this: FsStorage, ...args: Parameters<typeof originalSave>) {
+        t.mock.method(Date, "now", () => realDateNow() + 120000);
+        return originalSave.apply(this, args);
+    });
+    assert.equal((await call(boardPath + "/document", "expiring", "PUT", {
+        document: { ...beforeExpiry.document, title: "expired write" }, version: beforeExpiry.version, clientId: "expired",
+    })).status, 401);
+    t.mock.restoreAll();
+    assert.notEqual((await (await call(boardPath + "/document", "viewer")).json()).document.title, "expired write");
+    for (const [grant, upstream] of [
+        ["verify-expiring", "/api/canvas/introspect"], ["context-expiring", "/api/canvas/internal/boards"],
+    ]) {
+        t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const response = await originalFetch(input, init);
+            if (input === gateway.base + upstream && new Headers(init?.headers).get("authorization") === "Bearer " + grant) {
+                t.mock.method(Date, "now", () => realDateNow() + 120000);
+            }
+            return response;
+        });
+        const response = await call("/api/hosted/me?board=" + boardId, grant);
+        assert.equal(response.status, 401);
+        assert.equal(response.headers.get("X-Canvas-Session-Invalid"), "1");
+        t.mock.restoreAll();
+    }
+
+    // The gateway still recognizes these fixture Grants. A local logout must survive restart.
+    await hosted.close();
+    await http.close();
+    hosted = open();
+    http = await listen(hosted.app);
+    for (const grant of ["logout", "logout-write", oldSessionGrant, newSessionGrant, unseenSessionGrant]) {
+        assert.equal((await call(boardPath + "/prompt-draw", grant)).status, 401);
+    }
+    assert.equal(introspections.get("logout"), verificationCount);
+    for (const grant of [otherSessionGrant, otherUserGrant]) {
+        assert.equal((await call(boardPath + "/prompt-draw", grant)).status, 200);
+    }
 });

@@ -4,10 +4,11 @@ import { toast } from "sonner";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { SidePanelSearch } from "./search";
 import { useQuery } from "@tanstack/react-query";
-import { BookOpen, ChevronRight, Eye, FileText, LoaderCircle, Plus } from "lucide-react";
+import { BookOpen, ChevronRight, Dice5, Eye, FileText, LoaderCircle, Plus } from "lucide-react";
 import type { PluginCanvasSideTab } from "@infinite-canvas/plugin-sdk";
 import { canvasInsertAsset } from "@infinite-canvas/plugin-sdk/builtin";
 import { getPluginErrorMessage } from "@infinite-canvas/shared/plugins";
+import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { cn } from "@infinite-canvas/plugin-sdk/ui/utils";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { runPluginCallback } from "@workbench/lib/plugins/runtime";
@@ -15,6 +16,8 @@ import { PromptDetailDialog } from "@workbench/components/prompts/prompt-detail-
 import { fetchSourcePrompts, type Prompt } from "@workbench/services/api/prompts";
 import { usePromptSourceStore } from "@workbench/stores/use-prompt-source-store";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
+import { CanvasPromptDrawDialog } from "../canvas-prompt-draw";
+import { usePromptDrawAccess } from "@workbench/lib/prompt-draw";
 
 export function CanvasPromptsTab({ ctx, view }: ComponentProps<PluginCanvasSideTab["Content"]>) {
     const sources = usePromptSourceStore((state) => state.sources);
@@ -22,6 +25,8 @@ export function CanvasPromptsTab({ ctx, view }: ComponentProps<PluginCanvasSideT
     const [keyword, setKeyword] = useState("");
     const [expanded, setExpanded] = useState<Record<string, boolean>>({});
     const [detail, setDetail] = useState<Prompt | null>(null);
+    const [drawOpen, setDrawOpen] = useState(false);
+    const drawAccess = usePromptDrawAccess();
     const copyPrompt = async (prompt: string) => {
         if (ctx.signal.aborted) return;
         try {
@@ -37,11 +42,21 @@ export function CanvasPromptsTab({ ctx, view }: ComponentProps<PluginCanvasSideT
         catch (error) { if (!ctx.signal.aborted) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error); }
     };
     return <div className="flex h-full flex-col">
+        {drawAccess ? <div className="px-3 pb-2 pt-1">
+            <Button type="button" variant="ghost" onClick={() => setDrawOpen(true)} className="w-full justify-start px-2">
+                <Dice5 className="size-4" />提示词抽卡
+            </Button>
+        </div> : null}
         <div className="px-3 pb-2.5 pt-1"><SidePanelSearch placeholder="搜索提示词" value={keyword} onChange={setKeyword} /></div>
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3"><div className="space-y-1">
             {enabledSources.length ? enabledSources.map((source) => <PromptSourceGroup key={source.id} sourceId={source.id} sourceName={source.name} keyword={keyword} open={!!expanded[source.id]} onToggle={() => setExpanded((previous) => ({ ...previous, [source.id]: !previous[source.id] }))} onInsert={insertPrompt} onView={(item) => { if (!ctx.signal.aborted) setDetail(item); }} />) : <ListEmpty text="暂无提示词" className="pt-12" />}
         </div></div>
         <PromptDetailDialog prompt={detail} onClose={() => setDetail(null)} onCopy={(prompt) => void copyPrompt(prompt)} />
+        <CanvasPromptDrawDialog open={drawOpen} onClose={() => setDrawOpen(false)} onInsert={async (prompt) => {
+            if (ctx.signal.aborted) return;
+            await ctx.commands.execute(canvasInsertAsset, { asset: { kind: "text", content: prompt, title: "抽卡提示词" }, position: view.getCenter() }, { scope: ctx.scope });
+            if (!ctx.signal.aborted) setDrawOpen(false);
+        }} />
     </div>;
 }
 

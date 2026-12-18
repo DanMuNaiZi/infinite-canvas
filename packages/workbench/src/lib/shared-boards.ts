@@ -1,4 +1,4 @@
-import { fetchHosted, isHostedCanvas } from "@workbench/lib/hosted-session";
+import { fetchHosted, getHostedBoardPermissions, isHostedCanvas, subscribeHostedPermissions } from "@workbench/lib/hosted-session";
 
 export type BoardRole = "owner" | "manager" | "editor" | "viewer";
 export type SharedBoard = {
@@ -27,6 +27,7 @@ export type BoardGrant = {
 };
 export type BoardMembers = { members: BoardMember[]; grants: BoardGrant[] };
 export type BoardStatus = {
+    promptDraw?: { enabled: boolean; revision: string; maxRisk: number };
     role?: BoardRole;
     canConfigureBilling?: boolean;
     canManageSharing?: boolean;
@@ -55,6 +56,7 @@ const listeners = new Set<() => void>();
 export function setHostedBoardScope(id: string | undefined, userId: string | undefined) {
     scopedBoard = id;
     actorId = userId === undefined ? undefined : Number(userId);
+    syncBoardPermissions();
 }
 export function hostedBoardActor() { return actorId; }
 export function initializeBoardImageBaseline(accept: (before: string, after: string) => void) { acceptVersionEdge = accept; }
@@ -72,6 +74,19 @@ export function subscribeBoardStatus(notify: () => void) {
     listeners.add(notify);
     return () => { listeners.delete(notify); };
 }
+function syncBoardPermissions() {
+    if (!scopedBoard) return;
+    const access = getHostedBoardPermissions();
+    if (!access || access.boardId !== scopedBoard) {
+        setBoardStatus({ unavailable: true, role: undefined, canManageSharing: false, canConfigureBilling: false, promptDraw: undefined });
+        return;
+    }
+    setBoardStatus({
+        role: access.role, canManageSharing: access.canManage, canConfigureBilling: access.canConfigureBilling,
+        promptDraw: access.promptDraw, unavailable: false,
+    });
+}
+subscribeHostedPermissions(syncBoardPermissions);
 
 export const boardsEndpoint = "/api/canvas/boards";
 export const boardEndpoint = (id: string) => boardsEndpoint + "/" + encodeURIComponent(id);
