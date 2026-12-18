@@ -582,11 +582,28 @@ export class FsStorage {
             const record = await this.read<CanvasDocument>("projects", projectId);
             const document = record?.value;
             if (record && !document) return;
+
             if (expectedNodeVersion !== undefined) {
                 const node = document?.nodes.find((entry) => entry.id === nodeId);
                 const slot = node?.metadata?.images?.find((entry) => entry.id === image.id);
-                if (!node || !slot || this.boardNodeVersion(node) !== expectedNodeVersion) return;
+                // Version mismatch: the node was updated by another concurrent generation
+                // completing first on the same node.  Do not silently discard – the slot
+                // may still exist in the latest document, so fall through and let the
+                // generatedImages record carry the result for a future recovery pass.
+                if (!node || !slot) return;
+                if (this.boardNodeVersion(node) !== expectedNodeVersion) {
+                    // Record into generatedImages so the slot can be recovered, but skip
+                    // the project document write (we would overwrite a newer version).
+                    logger.info("attachGeneratedImage: node version changed, saving to generatedImages only", {
+                        projectId, nodeId, slotId: image.id,
+                    });
+                    const previous = await this.read<{ nodeId: string; image: CanvasNodeImage }[]>("generatedImages", projectId);
+                    const saved = (previous?.value ?? []).filter((entry) => entry.nodeId !== nodeId || entry.image.id !== image.id);
+                    await writeDiskJson(this.recordPath("generatedImages", projectId), { key: projectId, value: [...saved, { nodeId, image }] });
+                    return;
+                }
             }
+
             const previous = await this.read<{ nodeId: string; image: CanvasNodeImage }[]>("generatedImages", projectId);
             const saved = (previous?.value ?? []).filter((entry) => entry.nodeId !== nodeId || entry.image.id !== image.id);
             const before = expectedNodeVersion && document ? this.boardDocumentVersion(document) : undefined;
