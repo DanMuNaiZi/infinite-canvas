@@ -333,11 +333,35 @@ export function createHostedBoards(options: {
             }
         }
 
+        // Buffer the request body before forwarding so a browser disconnect does
+        // not truncate the POST to the gateway.  The gateway owns idempotency and
+        // charging; archiving is already protected by options.shutdown below.
+        let bodyBuffer: Buffer;
+        try {
+            const reader = (Readable.toWeb(req) as ReadableStream<Uint8Array>).getReader();
+            const chunks: Buffer[] = [];
+            let total = 0;
+            for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                total += value.byteLength;
+                if (total > hostedAssetBytes) {
+                    await reader.cancel().catch(() => undefined);
+                    return void res.status(413).json({ error: { code: "BOARD_REQUEST_TOO_LARGE" } });
+                }
+                chunks.push(Buffer.from(value));
+            }
+            bodyBuffer = Buffer.concat(chunks, total);
+        } catch {
+            if (!res.destroyed) sendError(res, 400, "BOARD_REQUEST_READ_FAILED");
+            return;
+        }
+
         // The gateway owns idempotency and charging. A browser disconnect does not cancel archiving.
         const response = await fetch(options.gatewayOrigin + gatewayPrefix + "/" + board.id + rest.slice("/v1".length), {
-            method: "POST", headers, body: Readable.toWeb(req) as ReadableStream<Uint8Array>,
-            duplex: "half", redirect: "manual", signal: options.shutdown,
-        } as RequestInit & { duplex: "half" });
+            method: "POST", headers, body: bodyBuffer,
+            redirect: "manual", signal: options.shutdown,
+        } as RequestInit);
         if (response.status !== 200) {
             if (res.destroyed) {
                 await response.body?.cancel();
