@@ -34,7 +34,13 @@ export async function startHosted(userId?: string) {
             await loadChannelConfig();
             if (!boardId) return;
             const signal = hostedSessionSignal();
-            if (signal) void configureHostedModels(signal).catch(() => {});
+            if (signal) {
+                try {
+                    await configureHostedModels(signal);
+                } catch (error) {
+                    if (!signal.aborted) console.warn("[web] shared board model setup deferred", error);
+                }
+            }
         }),
     ]);
     const { createBrowserModels } = await import("../services/api/models/browser");

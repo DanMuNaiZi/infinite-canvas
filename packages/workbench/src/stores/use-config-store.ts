@@ -137,12 +137,15 @@ export function modelCapabilityOf(config: AiConfig, value: string): ModelCapabil
 
 export function resolveModelForCapability(config: AiConfig, currentModel: string | undefined, capability: ModelCapability) {
     const defaultModel = capability === "image" ? config.imageModel : capability === "video" ? config.videoModel : capability === "audio" ? config.audioModel : config.textModel;
+    const sharedBoard = hostedBoardScope() !== undefined;
     for (const model of [currentModel, defaultModel]) {
         if (!model) continue;
         const configuredCapability = modelCapabilityOf(config, model);
-        // Keep unavailable selections visible so the readiness check blocks the
-        // request. Only a known capability switch may choose another model.
-        if (!configuredCapability || configuredCapability === capability) return model;
+        // Keep unavailable selections visible in personal canvases so the
+        // readiness check can explain the missing configuration. Shared boards
+        // receive a server-scoped model list, so stale node selections must
+        // fall back to a currently available model instead.
+        if (configuredCapability === capability || (!configuredCapability && !sharedBoard)) return model;
     }
     return "";
 }
