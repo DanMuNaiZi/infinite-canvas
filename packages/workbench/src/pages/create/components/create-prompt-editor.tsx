@@ -30,7 +30,7 @@ export function CreationPromptEditor({ value, references, placeholder, onChange,
         : [];
 
     useEffect(() => {
-        for (const item of images) if (item.storageKey) void loadImagePreview(item.storageKey);
+        for (const item of images) void loadImagePreview(item.storageKey, item.url || item.dataUrl);
     }, [images]);
 
     useEffect(() => {
@@ -97,7 +97,7 @@ export function CreationPromptEditor({ value, references, placeholder, onChange,
         token.dataset.mention = `@${label}`;
         token.className = "mx-1 inline-flex size-5 items-center overflow-hidden rounded-sm border bg-muted align-[-0.2em] text-[10px]";
         token.title = `@${label} · ${item.name}`;
-        const source = item.dataUrl || previewUrlFor(item.storageKey);
+        const source = item.dataUrl || previewUrlFor(item.storageKey, item.url);
         if (source) {
             const image = document.createElement("img");
             image.src = source;
@@ -161,7 +161,7 @@ export function CreationPromptEditor({ value, references, placeholder, onChange,
                                 selectMention(item, label);
                             }}
                         >
-                            {item.dataUrl || previewUrlFor(item.storageKey) ? <img src={item.dataUrl || previewUrlFor(item.storageKey)} alt="" className="size-9 rounded-md bg-muted object-cover" /> : null}
+                            {item.dataUrl || previewUrlFor(item.storageKey, item.url) ? <img src={item.dataUrl || previewUrlFor(item.storageKey, item.url)} alt="" className="size-9 rounded-md bg-muted object-cover" /> : null}
                             <span className="min-w-0">
                                 <span className="block font-medium">@{label}</span>
                                 <span className="block truncate text-xs text-muted-foreground">{item.name}</span>
@@ -213,8 +213,8 @@ export function CreationPromptEditor({ value, references, placeholder, onChange,
                 </Button>
                 <Dialog.Root open={expanded} onOpenChange={setExpanded}>
                     <Dialog.Portal>
-                        <Dialog.Overlay className="fixed inset-0 z-[1100] bg-black/45" />
-                        <Dialog.Content className="fixed left-1/2 top-1/2 z-[1100] w-[min(760px,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 rounded-2xl border bg-card p-5 shadow-2xl" onOpenAutoFocus={(event) => event.preventDefault()}>
+                        <Dialog.Overlay className="fixed inset-0 z-[1100] bg-black/45 duration-200 ease-out motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:fade-in-0 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:fade-out-0" />
+                        <Dialog.Content className="fixed left-1/2 top-1/2 z-[1100] w-[min(760px,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 rounded-2xl border bg-card p-5 shadow-2xl duration-200 ease-out motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:fade-in-0 motion-safe:data-[state=open]:zoom-in-95 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:fade-out-0 motion-safe:data-[state=closed]:zoom-out-95" onOpenAutoFocus={(event) => event.preventDefault()}>
                             <div className="flex items-center justify-between gap-2">
                                 <Dialog.Title className="text-base font-semibold">编辑提示词</Dialog.Title>
                                 <Dialog.Close asChild>

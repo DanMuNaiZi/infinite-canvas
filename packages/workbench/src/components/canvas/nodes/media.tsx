@@ -32,7 +32,7 @@ export function MediaContent({ ctx }: CanvasNodeContentProps) {
                 onMouseDown={(event) => event.stopPropagation()}
             >
                 <RefreshCw className="size-3.5" />
-                {node.metadata.tasks?.length ? "查询原任务" : "重试"}
+                {node.metadata.webVideoTask || node.metadata.tasks?.length ? "查询原任务" : "重试"}
             </button>
         </div>
     );

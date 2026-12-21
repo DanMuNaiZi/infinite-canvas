@@ -9,6 +9,7 @@ import { workspaceConfigWrites } from "@workbench/stores/use-workspace-config-st
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
 import { useCanvasProjectActions } from "@workbench/hooks/use-canvas-project-actions";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
+import { getBoardStatus, hostedBoardScope, subscribeBoardStatus } from "@workbench/lib/shared-boards";
 import "./storage-notice.css";
 
 export function StorageNotice({ children }: { children: (open: boolean) => ReactNode }) {
@@ -45,7 +46,9 @@ export function StorageNotice({ children }: { children: (open: boolean) => React
     const status = projectId ? statuses[projectId] : undefined;
     const deletion = projectId ? deletions[projectId] : undefined;
     const deletionIssue = deletion === "error";
-    const projectIssue = !deletion && status === "error";
+    const board = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
+    const shared = projectId === hostedBoardScope() && Boolean(hostedBoardScope());
+    const projectIssue = !deletion && status === "error" && !(shared && board.conflict);
     const noticeKey = deletion ? deletionIssue ? `${projectId}:delete:error` : "" : projectIssue ? `${projectId}:${status}` : loadError || error?.code || "";
     const open = Boolean(noticeKey) && dismissedNotice !== noticeKey;
     const { scope, copyProject, deleteProjects, creating } = useCanvasProjectActions(`storage-notice:${projectId ?? ""}:${noticeKey}:${open}`);
@@ -56,8 +59,8 @@ export function StorageNotice({ children }: { children: (open: boolean) => React
         {children(open || ownsFocus)}
         <Dialog.Root open={open} onOpenChange={(next) => { if (!next) setDismissedNotice(noticeKey); }}>
             <Dialog.Portal>
-                <Dialog.Overlay className="fixed inset-0 z-[1300] bg-black/45" />
-                <Dialog.Content className="workbench-dialog storage-notice fixed left-1/2 top-1/2 z-[1300] max-h-[calc(100dvh_-_16px)] w-[calc(100%_-_16px)] max-w-[520px] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-[8px] bg-(--workbench-elevated-panel) px-6 py-5 text-(--workbench-elevated-text) outline-none"
+                <Dialog.Overlay className="fixed inset-0 z-[1300] bg-black/45 duration-200 ease-out motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:fade-in-0 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:fade-out-0" />
+                <Dialog.Content className="workbench-dialog storage-notice fixed left-1/2 top-1/2 z-[1300] max-h-[calc(100dvh_-_16px)] w-[calc(100%_-_16px)] max-w-[520px] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-[8px] bg-(--workbench-elevated-panel) px-6 py-5 text-(--workbench-elevated-text) outline-none duration-200 ease-out motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:fade-in-0 motion-safe:data-[state=open]:zoom-in-95 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:fade-out-0 motion-safe:data-[state=closed]:zoom-out-95"
                     data-custom-colors={customColors || undefined}
                     onEscapeKeyDown={(event) => event.stopPropagation()}
                     onPointerDownOutside={(event) => event.preventDefault()}
@@ -88,14 +91,14 @@ export function StorageNotice({ children }: { children: (open: boolean) => React
                         {projectId && deletionIssue && <Button type="button" size="sm" variant="destructive" onClick={() => void deleteProjects([projectId])}>重试删除</Button>}
                         {projectId && projectIssue ? <>
                             <Button type="button" size="sm" variant="outline" onClick={() => void useCanvasStore.getState().flush(projectId).catch(() => undefined)}>重试保存</Button>
-                            <Button type="button" size="sm" variant="outline" disabled={creating} onClick={async () => {
+                            {!shared && <Button type="button" size="sm" variant="outline" disabled={creating} onClick={async () => {
                                 if (!scope || scope.signal.aborted) return;
                                 const id = await copyProject(projectId);
                                 if (id && !scope.signal.aborted) navigate(`/canvas/${id}`);
                             }}>
                                 {creating && <LoaderCircle aria-hidden className="size-3.5 animate-spin" />}
                                 另存为新画布
-                            </Button>
+                            </Button>}
                         </> : null}
                         {!deletionIssue && <Button type="button" size="sm" variant="destructive" onClick={() => {
                             if (projectId && projectIssue) {

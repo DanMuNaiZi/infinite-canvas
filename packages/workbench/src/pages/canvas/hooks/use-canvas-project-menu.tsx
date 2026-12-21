@@ -8,6 +8,7 @@ import { canvasUndo, canvasRedo, menus } from "@infinite-canvas/plugin-sdk/built
 import { PluginError } from "@infinite-canvas/shared/plugins";
 import type { CanvasSession } from "@workbench/lib/canvas/canvas-session";
 import { builtinPlugin } from "@workbench/lib/plugins/registry";
+import { workbenchHomePath } from "@workbench/constant/navigation-tools";
 
 export function registerCanvasProjectMenu(session: CanvasSession, navigate: NavigateFunction, feedback: Pick<typeof toast, "error"> = toast) {
     let active = true;
@@ -26,7 +27,7 @@ export function registerCanvasProjectMenu(session: CanvasSession, navigate: Navi
                     feedback.error(text, workbenchMessageOptions.error);
                 };
                 const defaults: PluginMenuItem[] = [
-                    { id: "builtin:home", type: "action", icon: <Home />, title: "主页", run: () => navigate("/") },
+                    { id: "builtin:home", type: "action", icon: <Home />, title: "主页", run: () => navigate(workbenchHomePath) },
                     { id: "builtin:projects", type: "action", icon: <Images />, title: "我的画布", run: () => navigate("/canvas") },
                     { id: "builtin:project:separator", type: "separator" },
                     { id: "builtin:history:separator", type: "separator" },

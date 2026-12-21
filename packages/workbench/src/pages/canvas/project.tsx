@@ -3,8 +3,8 @@ import { PluginPanels } from "@workbench/components/plugins/plugin-contributions
 import { getPluginErrorMessage, PluginError } from "@infinite-canvas/shared/plugins";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import type { DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
-import { useNavigate, useParams } from "react-router-dom";
-import { Group, LoaderCircle, Video } from "lucide-react";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { Dice5, FoldHorizontal, Group, LoaderCircle, UnfoldHorizontal, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 
 import { useConfigStore } from "@workbench/stores/use-config-store";
@@ -32,11 +32,12 @@ import { useCanvasStore, type CanvasProject } from "@workbench/stores/canvas/use
 import { useCanvasProjectActions } from "@workbench/hooks/use-canvas-project-actions";
 import { CanvasSession } from "@workbench/lib/canvas/canvas-session";
 import { canvasApply, canvasUndo, canvasRedo, canvasSelect, canvasViewport, canvasFocusNode, canvasDeleteNodes, canvasGroupNodes, canvasUngroupNodes, commands, nodePreviewImage, canvasImportMedia, canvasInsertAsset } from "@infinite-canvas/plugin-sdk/builtin";
-import type { CanvasAssetInput, CommandContext, PluginCommand } from "@infinite-canvas/plugin-sdk";
+import type { CanvasAssetInput, CommandContext, PluginCommand, PluginMenuItem } from "@infinite-canvas/plugin-sdk";
 import { executeCommand } from "@workbench/lib/plugins/commands";
 import { registerChangedCanvasAssets } from "@workbench/lib/canvas/register-canvas-asset";
 import { builtinPlugin, pluginRegistry, workspaceBinding } from "@workbench/lib/plugins/registry";
 import { readImageBlob } from "@workbench/services/image-storage";
+import { fetchHosted, isHostedCanvas } from "@workbench/lib/hosted-session";
 import { readMediaBlob } from "@workbench/services/file-storage";
 import { readVideoPlayhead } from "@workbench/components/media-player";
 import type { CanvasDocumentOp } from "@infinite-canvas/shared/canvas/ops/apply";
@@ -52,7 +53,7 @@ import { useNodeInfo } from "@workbench/pages/canvas/hooks/use-node-info";
 import { useCanvasClearConfirmation } from "@workbench/pages/canvas/hooks/use-canvas-clear-confirmation";
 import { useCanvasProjectExport } from "@workbench/pages/canvas/hooks/use-canvas-project-export";
 import { useCanvasProjectMenu } from "@workbench/pages/canvas/hooks/use-canvas-project-menu";
-import { registerCanvasMediaImport } from "@workbench/lib/canvas/media-import";
+import { prepareCanvasMediaFiles, registerCanvasMediaImport } from "@workbench/lib/canvas/media-import";
 import { registerCanvasAssetInsert } from "@workbench/lib/canvas/asset-insert";
 import { registerCanvasNodeActions } from "@workbench/lib/canvas/node-actions";
 import { registerCanvasNodeMenus } from "@workbench/lib/canvas/node-menus";
@@ -63,22 +64,29 @@ import { registerCanvasClipboard } from "@workbench/lib/canvas/clipboard";
 import { registerCanvasClear } from "@workbench/lib/canvas/canvas-clear";
 import { registerCanvasViewCommands } from "@workbench/lib/canvas/canvas-view-commands";
 import { getGroupResourceNodes, getNodeMediaResource, isCanvasReferenceNode } from "@workbench/lib/canvas/canvas-resource-references";
-import { canvasNeighbors } from "@workbench/lib/canvas/graph-index";
+import { canvasGroupMembers, canvasNeighbors } from "@workbench/lib/canvas/graph-index";
 import { canGroupSelectedNodes, canUngroupSelectedNodes, findContainingGroupId, findGroupDropTarget, snapNodesIntoGroup } from "@infinite-canvas/shared/canvas/ops/groups";
+import { computeNodeAlignment, type AlignmentGuide } from "@workbench/lib/canvas/alignment-guides";
 import { getConnectionTargetAnchor, normalizeConnection } from "@workbench/lib/canvas/canvas-node-geometry";
 import {
     audioExtension,
     imageExtension,
-    isAudioFile,
     resetInterruptedGeneration,
 } from "@workbench/lib/canvas/canvas-generation-helpers";
 import { getNodeDefinition, useNodeRegistryVersion } from "@workbench/lib/canvas/node-registry";
 import { registerBuiltinNodes } from "@workbench/components/canvas/nodes/builtin-nodes";
 import { CanvasRefreshShell } from "@workbench/components/canvas/canvas-refresh-shell";
 import { ConnectionCreateMenu, NodeCreateMenu, type PendingConnectionCreate } from "@workbench/components/canvas/canvas-create-menus";
-import { CanvasNodeType, type CanvasNodeData, type CanvasNodeMetadata, type Position } from "@infinite-canvas/shared/canvas/schema/canvas";
+import { CanvasNodeType, type CanvasDocument, type CanvasNodeData, type CanvasNodeMetadata, type Position } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { type ConnectionHandle, type ContextMenuState, type SelectionBox, type ViewportTransform } from "@workbench/types/canvas";
 import { pasteSystemClipboard } from "./clipboard";
+import { boardEndpoint, boardRoleLabels, canManageBoard, getBoardStatus, hostedBoardScope, subscribeBoardStatus, type SharedBoard } from "@workbench/lib/shared-boards";
+import { BoardContents, BoardUsage, useBoardGenerationHistory } from "./shared-boards";
+import { BoardManagement } from "./components/board-management";
+import { CanvasPromptDrawDialog } from "@workbench/components/canvas/canvas-prompt-draw";
+import { usePromptDrawAccess } from "@workbench/lib/prompt-draw";
+import { exportCanvasProjects } from "@workbench/lib/canvas/canvas-export";
+import { useQuery } from "@tanstack/react-query";
 
 // Register built-in nodes in the shared registry once when the module loads.
 registerBuiltinNodes();
@@ -88,7 +96,7 @@ type ConnectionDropTarget = {
     isNearNode: boolean;
 };
 
-type ImagePreviewRecord = { nodeId: string; title: string; url?: string; close: () => void };
+type ImagePreviewRecord = { nodeId: string; title: string; url?: string; failed?: boolean; close: () => void };
 
 const CONNECTION_HANDLE_HIT_RADIUS = 40;
 const CONNECTION_NODE_HIT_PADDING = 32;
@@ -96,26 +104,53 @@ const CONNECTION_NODE_HIT_PADDING = 32;
 export default function CanvasPage() {
     const { id: projectId = "" } = useParams<{ id: string }>();
     const navigate = useNavigate();
+    const shared = hostedBoardScope() === projectId;
+    const board = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
     const hydrated = useCanvasStore((state) => state.hydrated);
     const reloadVersion = useCanvasStore((state) => state.reloads[projectId] ?? 0);
     const deletionStatus = useCanvasStore((state) => state.projectDeletions[projectId]);
     const exists = useCanvasStore((state) => state.projects.some((project) => project.id === projectId));
     const { deleteProjects } = useCanvasProjectActions(`canvas-deletion:${projectId}`);
     const [opened, setOpened] = useState<{ project: CanvasProject; session: CanvasSession; reloadVersion: number } | null>(null);
+    const [expandedGroups, setExpandedGroups] = useState(new Map<string, Set<string>>());
+    const expandedBatchNodeIds = expandedGroups.get(projectId) ?? new Set<string>();
+    const setExpandedBatchNodeIds = useCallback((update: SetStateAction<Set<string>>) => {
+        setExpandedGroups((current) => {
+            const ids = current.get(projectId) ?? new Set<string>();
+            const next = typeof update === "function" ? update(ids) : update;
+            if (next === ids && current.has(projectId)) return current;
+            const groups = new Map(current);
+            groups.set(projectId, next);
+            return groups;
+        });
+    }, [projectId]);
     useEffect(() => {
         if (!hydrated || deletionStatus) return;
         const project = useCanvasStore.getState().openProject(projectId);
-        if (!project) { navigate("/canvas", { replace: true }); return; }
-        const nodes = resetInterruptedGeneration(project.nodes, projectId, Boolean(models.tasks));
+        if (!project) { if (!shared) navigate("/canvas", { replace: true }); return; }
+        const nodes = shared ? project.nodes : resetInterruptedGeneration(project.nodes, projectId, Boolean(models.tasks));
         const restored = { ...project, nodes };
         if (nodes.some((node, i) => node !== project.nodes[i])) useCanvasStore.getState().updateProject(projectId, { nodes });
-        const session = new CanvasSession({ project: restored, store: useCanvasStore.getState() });
+        const session = new CanvasSession({
+            project: restored,
+            store: useCanvasStore.getState(),
+            ...(shared && { canEdit: () => {
+                const status = getBoardStatus();
+                return !status.unavailable && status.role !== "viewer";
+            } }),
+        });
         const unsubscribe = useCanvasStore.subscribe((state) => {
             if (state.projectDeletions[projectId]) void session.close().catch((error) => console.error("画布退出保存失败", error));
         });
         setOpened({ project: restored, session, reloadVersion });
         return () => { unsubscribe(); void session.close().catch((error) => console.error("画布退出保存失败", error)); };
-    }, [deletionStatus, exists, hydrated, navigate, projectId, reloadVersion]);
+    }, [deletionStatus, exists, hydrated, navigate, projectId, reloadVersion, shared]);
+    if (shared && (board.unavailable || (hydrated && !exists))) return (
+        <main className="flex h-full flex-col items-center justify-center gap-4 bg-background text-foreground">
+            <p role="status">该画板不存在，或你的访问权限已撤销。</p>
+            <Button asChild variant="outline" size="sm"><Link to="/canvas">返回画布列表</Link></Button>
+        </main>
+    );
     if (deletionStatus) return (
         <main className="flex h-full flex-col items-center justify-center gap-4 bg-background text-foreground">
             <p role="status">{deletionStatus === "pending" ? "正在删除画布…" : "画布尚未删除完成，请重试。"}</p>
@@ -126,10 +161,24 @@ export default function CanvasPage() {
         </main>
     );
     if (!exists || !opened || opened.project.id !== projectId || opened.reloadVersion !== reloadVersion || opened.session.signal.aborted) return <CanvasRefreshShell />;
-    return <InfiniteCanvasPage key={`${projectId}:${reloadVersion}`} project={opened.project} session={opened.session} />;
+    return <InfiniteCanvasPage
+        key={`${projectId}:${reloadVersion}`}
+        project={opened.project}
+        session={opened.session}
+        expandedBatchNodeIds={expandedBatchNodeIds}
+        setExpandedBatchNodeIds={setExpandedBatchNodeIds}
+    />;
 }
 
-function InfiniteCanvasPage({ project, session }: { project: CanvasProject; session: CanvasSession }) {
+function InfiniteCanvasPage({ project, session, expandedBatchNodeIds, setExpandedBatchNodeIds }: {
+    project: CanvasProject;
+    session: CanvasSession;
+    expandedBatchNodeIds: Set<string>;
+    setExpandedBatchNodeIds: (update: SetStateAction<Set<string>>) => void;
+}) {
+    const shared = hostedBoardScope() === project.id;
+    const { role } = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
+    const readOnly = shared && role === "viewer";
     const commandOptions = useMemo(() => ({ session, scope: Object.freeze({ ...workspaceBinding, kind: "project" as const, projectId: session.projectId, signal: session.signal }), source: { kind: "ui" as const } }), [session]);
     const commitCanvas = useCallback((ops: CanvasDocumentOp[], nodeIds?: string[]) => {
         const pending = executeCommand(canvasApply, { ops, ...(nodeIds ? { selection: { nodeIds, connectionId: null } } : {}) }, commandOptions);
@@ -191,6 +240,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     const [pendingConnectionCreate, setPendingConnectionCreate] = useState<PendingConnectionCreate | null>(null);
     const [mouseWorld, setMouseWorld] = useState<Position>({ x: 0, y: 0 });
     const [selectionBox, setSelectionBox] = useState<SelectionBox | null>(null);
+    const [alignmentGuides, setAlignmentGuides] = useState<AlignmentGuide[]>([]);
     const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
     const { view, hoverNodeId, canvasTool, isMiniMapOpen } = useCanvasView(session, containerRef, setContextMenu);
     useLayoutEffect(() => view ? registerCanvasViewCommands(session, view) : undefined, [session, view]);
@@ -206,7 +256,48 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     const clearConfirmation = useCanvasClearConfirmation(session);
     const [imagePreview, setImagePreview] = useState<ImagePreviewRecord | null>(null);
     const imagePreviewRef = useRef<ImagePreviewRecord | null>(null);
-    const [expandedBatchNodeIds, setExpandedBatchNodeIds] = useState<Set<string>>(new Set());
+    const imageGroupIds = useMemo(() => nodes
+        .filter((node) => node.type === CanvasNodeType.Image && (node.metadata?.images?.length ?? 0) > 1)
+        .map((node) => node.id), [nodes]);
+    const setImageGroupsExpanded = useCallback((expanded: boolean) => {
+        session.signal.throwIfAborted();
+        setExpandedBatchNodeIds((current) => {
+            const next = new Set(current);
+            for (const id of imageGroupIds) {
+                if (expanded) {
+                    next.add(id);
+                } else {
+                    next.delete(id);
+                }
+            }
+            return next;
+        });
+    }, [imageGroupIds, session, setExpandedBatchNodeIds]);
+    const expandedImageGroupCount = imageGroupIds.filter((id) => expandedBatchNodeIds.has(id)).length;
+    const imageGroupActions: PluginMenuItem[] = [
+        {
+            id: "builtin:image-groups:expand",
+            type: "action",
+            title: "全部展开",
+            tooltip: "展开全部图片组",
+            icon: <UnfoldHorizontal />,
+            showLabel: true,
+            hidden: !imageGroupIds.length,
+            disabled: expandedImageGroupCount === imageGroupIds.length,
+            run: () => setImageGroupsExpanded(true),
+        },
+        {
+            id: "builtin:image-groups:collapse",
+            type: "action",
+            title: "全部收起",
+            tooltip: "收起全部图片组",
+            icon: <FoldHorizontal />,
+            showLabel: true,
+            hidden: !imageGroupIds.length,
+            disabled: expandedImageGroupCount === 0,
+            run: () => setImageGroupsExpanded(false),
+        },
+    ];
     const [isNodeDragging, setIsNodeDragging] = useState(false);
     const [isNodeResizing, setIsNodeResizing] = useState(false);
     const [dropTargetGroupId, setDropTargetGroupId] = useState<string | null>(null);
@@ -276,13 +367,17 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
             { command: nodePreviewImage, title: "预览图片", enabled: (input, context) => resolve(input, context).media.kind === "image", run: async (input, context) => {
                 const access = capture(input, context);
                 if (access.media.kind !== "image") { access.close(); throw new PluginError("PLUGIN_NOT_FOUND"); }
+                const { storageKey, url } = access.media;
+                // Hosted image cards can display HTTPS links whose servers disallow a cross-origin fetch.
+                const externalUrl = isHostedCanvas && !storageKey && url?.startsWith("https://") ? url : undefined;
+                let objectUrl: string | undefined;
                 let closed = false;
-                const record: ImagePreviewRecord = { nodeId: input.nodeId, title: access.node.title || "图片", close: () => {
+                const record: ImagePreviewRecord = { nodeId: input.nodeId, title: access.node.title || "图片", url: externalUrl, close: () => {
                     if (closed) return;
                     closed = true;
                     access.signal.removeEventListener("abort", record.close);
                     access.close();
-                    if (record.url) URL.revokeObjectURL(record.url);
+                    if (objectUrl) URL.revokeObjectURL(objectUrl);
                     if (imagePreviewRef.current === record) { imagePreviewRef.current = null; setImagePreview(null); }
                 } };
                 const previous = imagePreviewRef.current;
@@ -290,11 +385,12 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                 previous?.close();
                 access.signal.addEventListener("abort", record.close, { once: true });
                 setImagePreview(record);
+                if (externalUrl) return;
                 try {
-                    const blob = await readImageBlob(access.media.storageKey, access.media.url, { signal: access.signal });
+                    const blob = await readImageBlob(storageKey, url, { signal: access.signal });
                     access.signal.throwIfAborted();
-                    record.url = URL.createObjectURL(blob);
-                    setImagePreview({ ...record });
+                    objectUrl = URL.createObjectURL(blob);
+                    setImagePreview({ ...record, url: objectUrl });
                 } catch (error) { record.close(); throw error; }
             } },
         ];
@@ -461,8 +557,8 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     }, [nodes, size.height, size.width, viewport.k, viewport.x, viewport.y]);
 
     const visibleNodes = useMemo(
-        () => nodes.filter((node) => node.position.x + node.width > viewBounds.left && node.position.x < viewBounds.right && node.position.y + node.height > viewBounds.top && node.position.y < viewBounds.bottom),
-        [nodes, viewBounds],
+        () => nodes.filter((node) => expandedBatchNodeIds.has(node.id) || (node.position.x + node.width > viewBounds.left && node.position.x < viewBounds.right && node.position.y + node.height > viewBounds.top && node.position.y < viewBounds.bottom)),
+        [expandedBatchNodeIds, nodes, viewBounds],
     );
 
     const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
@@ -503,7 +599,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 
         const addNode = (nodeId: string) => {
             nodeIds.add(nodeId);
-            if (nodeById.get(nodeId)?.type === CanvasNodeType.Group) nodes.forEach((node) => node.metadata?.groupId === nodeId && nodeIds.add(node.id));
+            if (nodeById.get(nodeId)?.type === CanvasNodeType.Group) canvasGroupMembers(nodes, nodeId).forEach((member) => nodeIds.add(member.id));
         };
         addNode(activeNodeId);
         connections.forEach((connection) => {
@@ -737,7 +833,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
         setIsNodeDragging(true);
     }, []);
 
-    const finishNodeDrag = useCallback((clientX?: number, clientY?: number) => {
+    const finishNodeDrag = useCallback((clientX?: number, clientY?: number, disableSnap = false) => {
         if (rafRef.current) {
             cancelAnimationFrame(rafRef.current);
             rafRef.current = null;
@@ -747,14 +843,18 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
         const wasClick = !dragRef.current.hasMoved && dragRef.current.initialSelectedNodes.size === 1;
         const clickedNodeId = dragRef.current.initialSelectedNodes.keys().next().value;
         const currentViewport = viewportRef.current;
-        const dx = clientX == null ? 0 : (clientX - dragRef.current.startX) / currentViewport.k;
-        const dy = clientY == null ? 0 : (clientY - dragRef.current.startY) / currentViewport.k;
+        const rawDx = clientX == null ? 0 : (clientX - dragRef.current.startX) / currentViewport.k;
+        const rawDy = clientY == null ? 0 : (clientY - dragRef.current.startY) / currentViewport.k;
         const initialPositions = dragRef.current.initialSelectedNodes;
         const movedIds = dragRef.current.movedIds;
+        const { dx, dy } = dragRef.current.hasMoved && clientX != null && clientY != null
+            ? computeNodeAlignment(nodesRef.current, initialPositions, rawDx, rawDy, currentViewport.k, disableSnap)
+            : { dx: rawDx, dy: rawDy };
 
         nodeDraggingRef.current = false;
         setIsNodeDragging(false);
         setDropTargetGroupId(null);
+        setAlignmentGuides([]);
         if (dragRef.current.hasMoved && clientX != null && clientY != null) {
             try {
                 previewRef.current!.update((document) => {
@@ -764,9 +864,10 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                     });
                     const targetGroup = findGroupDropTarget(movedIds, moved);
                     if (targetGroup) return { ...document, nodes: snapNodesIntoGroup(movedIds, moved, targetGroup) };
+                    const groups = moved.filter((node) => node.type === CanvasNodeType.Group);
                     return { ...document, nodes: moved.map((node) => {
                         if (!movedIds.has(node.id) || node.type === CanvasNodeType.Group) return node;
-                        const groupId = findContainingGroupId(node, moved);
+                        const groupId = groups.length ? findContainingGroupId(node, groups) : undefined;
                         if (node.metadata?.groupId === groupId) return node;
                         return { ...node, metadata: { ...node.metadata, groupId } };
                     }) };
@@ -804,10 +905,11 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
             const currentViewport = viewportRef.current;
 
             if (dragRef.current.isDraggingNode) {
-                const dx = (event.clientX - dragRef.current.startX) / currentViewport.k;
-                const dy = (event.clientY - dragRef.current.startY) / currentViewport.k;
+                const rawDx = (event.clientX - dragRef.current.startX) / currentViewport.k;
+                const rawDy = (event.clientY - dragRef.current.startY) / currentViewport.k;
                 const initialPositions = dragRef.current.initialSelectedNodes;
                 const movedIds = dragRef.current.movedIds;
+                const disableSnap = event.altKey;
                 if (Math.abs(event.clientX - dragRef.current.startX) > 3 || Math.abs(event.clientY - dragRef.current.startY) > 3) {
                     dragRef.current.hasMoved = true;
                 }
@@ -815,10 +917,14 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                 // Drop-target detection and node updates both run once per frame; mousemove can fire far more often than the display refreshes.
                 if (rafRef.current) cancelAnimationFrame(rafRef.current);
                 rafRef.current = requestAnimationFrame(() => {
+                    const { dx, dy, guides } = dragRef.current.hasMoved
+                        ? computeNodeAlignment(nodesRef.current, initialPositions, rawDx, rawDy, currentViewport.k, disableSnap)
+                        : { dx: rawDx, dy: rawDy, guides: [] };
                     const previewNodes = nodesRef.current.map((node) => {
                         const initial = initialPositions.get(node.id);
                         return initial ? { ...node, position: { x: initial.x + dx, y: initial.y + dy } } : node;
                     });
+                    setAlignmentGuides(guides);
                     setDropTargetGroupId(findGroupDropTarget(movedIds, previewNodes)?.id || null);
                     try { previewRef.current!.update((document) => ({ ...document, nodes:
                         document.nodes.map((node) => {
@@ -876,7 +982,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 
     const handleGlobalMouseUp = useCallback(
         (event: MouseEvent) => {
-            finishNodeDrag(event.clientX, event.clientY);
+            finishNodeDrag(event.clientX, event.clientY, event.altKey);
 
             selectionBoxRef.current = null;
             setSelectionBox(null);
@@ -901,7 +1007,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     );
 
     useEffect(() => {
-        const handlePointerUp = (event: PointerEvent) => finishNodeDrag(event.clientX, event.clientY);
+        const handlePointerUp = (event: PointerEvent) => finishNodeDrag(event.clientX, event.clientY, event.altKey);
         const cancelNodeDrag = () => finishNodeDrag();
         window.addEventListener("mousemove", handleGlobalMouseMove);
         window.addEventListener("mouseup", handleGlobalMouseUp);
@@ -1001,9 +1107,10 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
             }
         };
 
+        if (readOnly) return;
         window.addEventListener("keydown", handleKeyDown);
         return () => window.removeEventListener("keydown", handleKeyDown);
-    }, [commandOptions, copySelectedNodes, nodeInfo, pasteClipboard, redoCanvas, selectedConnectionId, session, setConnecting, undoCanvas]);
+    }, [commandOptions, copySelectedNodes, nodeInfo, pasteClipboard, readOnly, redoCanvas, selectedConnectionId, session, setConnecting, undoCanvas]);
 
     const handleConnectStart = useCallback(
         (event: ReactMouseEvent, nodeId: string, handleType: "source" | "target") => {
@@ -1044,10 +1151,16 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
     const handleDrop = useCallback(
         (event: ReactDragEvent<HTMLDivElement>) => {
             event.preventDefault();
-            const files = Array.from(event.dataTransfer.files).filter(
-                (item) => item.type.startsWith("image/") || item.type.startsWith("video/") || isAudioFile(item),
-            );
-            if (!files.length) return;
+            const rawFiles = Array.from(event.dataTransfer.files);
+            if (!rawFiles.length) return;
+            const { files, skippedCount } = prepareCanvasMediaFiles(rawFiles);
+            if (!files.length) {
+                toast.warning("仅支持导入图片、视频或音频文件", workbenchMessageOptions.warning);
+                return;
+            }
+            if (skippedCount > 0) {
+                toast.warning(`已跳过 ${skippedCount} 个不支持的文件`, workbenchMessageOptions.warning);
+            }
 
             const position = screenToCanvas(event.clientX, event.clientY);
             const before = session.getSnapshot().nodes;
@@ -1057,7 +1170,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                 if (!commandOptions.scope.signal.aborted) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error);
             });
         },
-        [commandOptions, screenToCanvas],
+        [commandOptions, screenToCanvas, session],
     );
 
     const preventCanvasContextMenu = useCallback((event: ReactMouseEvent) => {
@@ -1091,30 +1204,35 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 
     return (
         <main className="isolate flex h-full min-h-0 overflow-hidden" style={{ background: theme.canvas.background, color: theme.node.text }}>
-            {view ? <CanvasSidePanel view={view} /> : null}
+            {view && !readOnly ? <CanvasSidePanel view={view} /> : null}
             <section className="relative min-w-0 flex-1 overflow-hidden">
-                {view ? <CanvasChrome session={session} view={view} /> : null}
+                {shared && <SharedBoardActions
+                    project={currentProject ?? project}
+                    role={role}
+                    imageGroups={{ total: imageGroupIds.length, expanded: expandedImageGroupCount, setExpanded: setImageGroupsExpanded }}
+                />}
+                {view && !readOnly ? <CanvasChrome session={session} view={view} /> : null}
 
                 <InfiniteCanvas
                     containerRef={containerRef}
                     viewport={viewport}
-                    tool={canvasTool}
+                    tool={readOnly ? "pan" : canvasTool}
                     backgroundMode={currentProject!.backgroundMode}
                     onViewportChange={(next) => {
                         setViewport(next);
                         setContextMenu(null);
                     }}
                     onCanvasMouseDown={(event) => {
-                        if (!referencePickerNodeId) handleCanvasMouseDown(event);
+                        if (!readOnly && !referencePickerNodeId) handleCanvasMouseDown(event);
                     }}
                     onCanvasDeselect={referencePickerNodeId ? undefined : deselectCanvas}
                     onCanvasDoubleClick={(event) => {
-                        if (referencePickerNodeId) return;
+                        if (readOnly || referencePickerNodeId) return;
                         setContextMenu(null);
                         setNodeCreatePosition(screenToCanvas(event.clientX, event.clientY));
                     }}
                     onContextMenu={preventCanvasContextMenu}
-                    onDrop={handleDrop}
+                    onDrop={readOnly ? undefined : handleDrop}
                 >
                     <svg className="absolute left-0 top-0 h-[10000px] w-[10000px] overflow-visible" style={{ pointerEvents: "none", transform: "translateZ(0)", zIndex: 0 }}>
                         {visibleConnections.map(({ connection, from, to }) => (
@@ -1150,7 +1268,8 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                             isConnectionTarget={connectionTargetNodeId === node.id}
                             isConnecting={Boolean(connectingParams)}
                             referenceSelectionState={!referenceConnectedNodeIds ? undefined : node.id === referencePickerNodeId ? "target" : referenceConnectedNodeIds.has(node.id) || !isCanvasReferenceNode(node, nodes) ? "disabled" : "available"}
-                            showPanel={!fullscreenNode && !isNodeResizing && dialogNodeId === node.id && !selectionBox && !getNodeDefinition(node.type)?.hidePanel}
+                            readOnly={readOnly}
+                            showPanel={!readOnly && !fullscreenNode && !isNodeResizing && dialogNodeId === node.id && !selectionBox && !getNodeDefinition(node.type)?.hidePanel}
                             isGroupDropTarget={dropTargetGroupId === node.id}
                             pluginHost={pluginHost}
                             registryVersion={nodeRegistryVersion}
@@ -1165,9 +1284,27 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                             onResizeEnd={handleNodeResizeEnd}
                             onTitleChange={handleNodeTitleChange}
                             onSelectReference={referenceConnectedNodeIds ? selectNodeReference : undefined}
-                            onContextMenu={handleNodeContextMenu}
+                            onContextMenu={readOnly ? (event) => event.preventDefault() : handleNodeContextMenu}
                         />
                     ))}
+
+                    {alignmentGuides.length ? (
+                        <svg className="pointer-events-none absolute left-0 top-0 h-[10000px] w-[10000px] overflow-visible" style={{ zIndex: 95 }}>
+                            {alignmentGuides.map((guide, index) => (
+                                <line
+                                    key={`${guide.axis}-${index}`}
+                                    x1={guide.axis === "x" ? guide.position : guide.start}
+                                    y1={guide.axis === "x" ? guide.start : guide.position}
+                                    x2={guide.axis === "x" ? guide.position : guide.end}
+                                    y2={guide.axis === "x" ? guide.end : guide.position}
+                                    stroke={theme.node.activeStroke}
+                                    strokeOpacity={0.75}
+                                    strokeWidth={1 / viewport.k}
+                                    strokeDasharray={`${4 / viewport.k} ${3 / viewport.k}`}
+                                />
+                            ))}
+                        </svg>
+                    ) : null}
 
                     {selectionBox ? (
                         <svg
@@ -1204,7 +1341,7 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                     onLeave={hideNodeToolbar}
                 />
 
-                {hasMultipleSelectedNodes && !selectionBox ? (
+                {!readOnly && hasMultipleSelectedNodes && !selectionBox ? (
                     <CanvasSelectionToolbar
                         nodes={selectedNodes}
                         viewport={viewport}
@@ -1212,13 +1349,13 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
                     />
                 ) : null}
 
-                {fullscreenNode && renderPluginPanel(fullscreenNode)}
-                <PluginPanels />
-                {view ? <CanvasToolbar session={session} view={view} /> : null}
+                {!readOnly && fullscreenNode && renderPluginPanel(fullscreenNode)}
+                {!readOnly && <PluginPanels />}
+                {view && !readOnly ? <CanvasToolbar session={session} view={view} imageGroupActions={imageGroupActions} /> : null}
 
                 {isMiniMapOpen ? <Minimap nodes={nodes} viewport={viewport} viewportSize={size} onViewportChange={setViewport} /> : null}
 
-                {contextMenu ? (
+                {!readOnly && contextMenu ? (
                     <CanvasNodeContextMenu
                         menu={contextMenu}
                         onClose={() => setContextMenu(null)}
@@ -1227,11 +1364,20 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
 
                 {nodeInfo ? <CanvasNodeInfoModal node={infoNode} open={Boolean(infoNode)} onClose={nodeInfo.close} /> : null}
 
-                {imageEditors}
+                {!readOnly && imageEditors}
 
                 <CanvasDialog title="图片详情" open={Boolean(imagePreview)} onClose={() => imagePreview?.close()}>
                     <div className="flex max-h-[80vh] items-center justify-center">
-                        {imagePreview?.url ? <img src={imagePreview.url} alt={imagePreview.title} className="max-h-[80vh] max-w-full object-contain" /> : imagePreview && <span className="p-6">正在读取图片…</span>}
+                        {imagePreview?.url && !imagePreview.failed ? (
+                            <img
+                                key={imagePreview.url}
+                                src={imagePreview.url}
+                                alt={imagePreview.title}
+                                referrerPolicy="no-referrer"
+                                onError={() => setImagePreview((current) => current && current.close === imagePreview.close ? { ...current, failed: true } : current)}
+                                className="max-h-[80vh] max-w-full object-contain"
+                            />
+                        ) : imagePreview && <span role="status" className="p-6">{imagePreview.failed ? "无法加载图片" : "正在读取图片…"}</span>}
                     </div>
                 </CanvasDialog>
 
@@ -1260,4 +1406,89 @@ function InfiniteCanvasPage({ project, session }: { project: CanvasProject; sess
             </section>
         </main>
     );
+}
+
+
+function SharedBoardActions({ project, role, imageGroups }: {
+    project: CanvasProject;
+    role?: SharedBoard["role"];
+    imageGroups: { total: number; expanded: number; setExpanded: (expanded: boolean) => void };
+}) {
+    const [view, setView] = useState<"management" | "usage" | "contents" | "conflict" | "draw" | null>(null);
+    const drawAccess = usePromptDrawAccess();
+    useBoardGenerationHistory(project.id);
+    const status = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
+    const { conflict, canConfigureBilling } = status;
+    const canManage = canManageBoard(status);
+    useLayoutEffect(() => {
+        if (view === "usage" || (canManage && view === "management")) {
+            return useCanvasStore.getState().deferProjectRefresh(project.id);
+        }
+    }, [canManage, project.id, view]);
+    const [conflictDismissed, setConflictDismissed] = useState<string>();
+    const [reloading, setReloading] = useState(false);
+    const [error, setError] = useState("");
+    const conflictOpen = Boolean(conflict && (view === "conflict" || (view === null && conflictDismissed !== conflict.version)));
+    const latest = useQuery({
+        queryKey: ["hosted-shared-board-latest", project.id, conflict?.version],
+        queryFn: async ({ signal }) => {
+            const response = await fetchHosted(boardEndpoint(project.id) + "/document", { signal });
+            if (!response.ok) throw new Error("暂时无法读取最新版本。");
+            return await response.json() as { document: CanvasDocument; version: string };
+        },
+        enabled: conflictOpen,
+    });
+    return <>
+        <div className="absolute left-4 top-16 z-[60] flex max-w-[calc(100%-32px)] flex-wrap items-center gap-2 rounded bg-background px-2 py-1 text-foreground shadow-sm">
+            <Button asChild size="sm" variant="ghost"><Link to="/canvas">返回画布</Link></Button>
+            {role === "viewer" && <span className="max-w-60 truncate text-sm">{project.title}</span>}
+            {conflict && <Button size="sm" variant="outline" onClick={() => { setView("conflict"); setError(""); }}>处理保存冲突</Button>}
+            {role && <span className="text-xs text-muted-foreground">{boardRoleLabels[role]}</span>}
+            {role === "viewer" && drawAccess && <Button size="sm" variant="ghost" onClick={() => setView("draw")}>
+                <Dice5 className="size-4" />提示词抽卡
+            </Button>}
+            {role === "viewer" && imageGroups.total > 0 && <>
+                <Button size="sm" variant="ghost" title="展开全部图片组" disabled={imageGroups.expanded === imageGroups.total} onClick={() => imageGroups.setExpanded(true)}>
+                    <UnfoldHorizontal className="size-4" />全部展开
+                </Button>
+                <Button size="sm" variant="ghost" title="收起全部图片组" disabled={imageGroups.expanded === 0} onClick={() => imageGroups.setExpanded(false)}>
+                    <FoldHorizontal className="size-4" />全部收起
+                </Button>
+            </>}
+            <Button size="sm" variant="ghost" onClick={() => setView("contents")}>素材与对话</Button>
+            <Button size="sm" variant="ghost" onClick={() => setView("usage")}>生图额度与历史</Button>
+            {canManage && <Button size="sm" variant="ghost" onClick={() => setView("management")}>共享设置</Button>}
+        </div>
+        {view === "draw" && <CanvasPromptDrawDialog open onClose={() => setView(null)} />}
+        {canManage && view === "management" && <BoardManagement id={project.id} onClose={() => setView(null)} />}
+        {view === "usage" && <BoardUsage id={project.id} canResolve={canManage && canConfigureBilling === true} onClose={() => setView(null)} />}
+        {view === "contents" && <BoardContents id={project.id} onClose={() => setView(null)} /> }
+        {conflictOpen && <CanvasDialog title="画板保存冲突" open onClose={() => { if (!reloading) { setConflictDismissed(conflict?.version); setView(null); } }} width={560}>
+            <div className="space-y-3 text-sm">
+                <p>有成员先保存了修改。你的草稿已保留在当前画板，可以导出后再加载最新版本。</p>
+                {latest.isPending && <p role="status">正在读取最新版本…</p>}
+                {latest.data && <p className="text-muted-foreground">最新版本 · {latest.data.document.title} · {latest.data.document.nodes.length} 个节点 · {new Date(latest.data.document.updatedAt).toLocaleString("zh-CN")}</p>}
+                {(error || latest.isError) && <p role="alert" className="text-destructive">{error || "暂时无法读取最新版本。"}</p>}
+                <div className="flex flex-wrap justify-end gap-2">
+                    <Button disabled={reloading} variant="outline" data-cancel onClick={() => { setConflictDismissed(conflict?.version); setView(null); }}>保留草稿</Button>
+                    <Button disabled={reloading} variant="outline" onClick={async () => {
+                        setError("");
+                        try {
+                            const draft = useCanvasStore.getState().openProject(project.id) ?? project;
+                            const snapshot = [draft] as Parameters<typeof exportCanvasProjects>[0];
+                            await exportCanvasProjects(snapshot, draft.title + " - 冲突草稿");
+                        }
+                        catch { setError("暂时无法导出草稿，请重试。"); }
+                    }}>导出草稿</Button>
+                    {latest.data && <Button disabled={reloading} variant="destructive" onClick={async () => {
+                        setError("");
+                        setReloading(true);
+                        try { await useCanvasStore.getState().reloadProject(project.id); setView(null); }
+                        catch { setError("暂时无法加载最新版本，草稿仍保留在当前画板。"); }
+                        finally { setReloading(false); }
+                    }}>放弃草稿并加载最新版</Button>}
+                </div>
+            </div>
+        </CanvasDialog>}
+    </>;
 }

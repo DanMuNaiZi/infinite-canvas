@@ -3,6 +3,8 @@ import type { CSSProperties, KeyboardEvent, MouseEvent, PointerEvent } from "rea
 import { createPortal } from "react-dom";
 import { ImagePreview } from "@workbench/components/ui/image-preview-group";
 import { FileText, Image as ImageIcon, Music2, Video } from "lucide-react";
+import { LayoutGroup, motion } from "motion/react";
+import { MOTION_POPOVER_SPRING, MOTION_TAB_SPRING } from "@workbench/components/ui/react-bits";
 
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { isImeComposing, isPlainEnterKey } from "@workbench/lib/keyboard-event";
@@ -49,7 +51,9 @@ export function CanvasPromptChipInput({ value, references, onChange, onSubmit, c
         if (!currentReferences.current.some((item) => item.active && item.id === reference.id && item.storageKey === reference.storageKey && item.sourceUrl === reference.sourceUrl && item.signal === reference.signal)) return;
         void openImage({ id: reference.id, storageKey: reference.storageKey, url: reference.sourceUrl, signal: reference.signal });
     }, [openImage]);
-    useEffect(() => { for (const reference of references) if (reference.kind === "image") void loadImagePreview(reference.storageKey); }, [references]);
+    useEffect(() => {
+        for (const reference of references) if (reference.kind === "image") void loadImagePreview(reference.storageKey, reference.sourceUrl);
+    }, [references]);
     useLayoutEffect(() => {
         if (imagePreview && !references.some((reference) => reference.active && reference.id === imagePreview.source.id && reference.storageKey === imagePreview.source.storageKey && reference.sourceUrl === imagePreview.source.url && reference.signal === imagePreview.source.signal)) imagePreview.close();
     }, [references, imagePreview]);
@@ -241,50 +245,59 @@ function MentionMenu({ container, rect, references, activeIndex, theme, onSelect
     const top = clamp(showAbove ? anchor.top - gap - menuHeight : anchor.bottom + gap, 8, window.innerHeight - menuHeight - 8);
 
     return createPortal(
-        <div
+        <motion.div
             ref={menuRef}
+            initial={{ opacity: 0, scale: 0.96, y: showAbove ? 4 : -4 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            transition={MOTION_POPOVER_SPRING}
             data-canvas-resource-mention-menu="true"
             data-canvas-no-zoom
             data-canvas-shortcuts-ignore
-            className="fixed z-[1100] max-h-56 w-64 overflow-y-auto rounded-xl border p-1 shadow-2xl backdrop-blur-md"
+            className={`fixed z-[1100] max-h-56 w-64 overflow-y-auto rounded-xl border p-1 shadow-2xl backdrop-blur-md ${showAbove ? "origin-bottom-left" : "origin-top-left"}`}
             style={{ left, top, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
             onPointerDown={stopCanvasInteraction}
             onMouseDown={stopCanvasInteraction}
             onClick={(event) => event.stopPropagation()}
         >
-            {references.map((reference, index) => (
-                <button
-                    key={reference.id}
-                    ref={index === activeIndex ? activeItemRef : undefined}
-                    type="button"
-                    className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition"
-                    style={{ background: index === activeIndex ? theme.toolbar.activeBg : "transparent", color: index === activeIndex ? theme.toolbar.activeText : theme.node.text }}
-                    onPointerDown={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        selectReference(reference);
-                    }}
-                    onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        selectReference(reference);
-                    }}
-                >
-                    <ReferencePreview reference={reference} />
-                    <span className="min-w-0 flex-1">
-                        <span className="block font-medium">{reference.label}</span>
-                        <span className="block truncate opacity-65">{reference.text || reference.title}</span>
-                    </span>
-                </button>
-            ))}
-        </div>,
+            <LayoutGroup id="canvas-mention-menu">
+                {references.map((reference, index) => {
+                    const active = index === activeIndex;
+                    return (
+                        <button
+                            key={reference.id}
+                            ref={active ? activeItemRef : undefined}
+                            type="button"
+                            className="relative flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors duration-150"
+                            style={{ color: active ? theme.toolbar.activeText : theme.node.text }}
+                            onPointerDown={(event) => {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                selectReference(reference);
+                            }}
+                            onClick={(event) => {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                selectReference(reference);
+                            }}
+                        >
+                            {active ? <motion.span layoutId="canvas-mention-active" transition={MOTION_TAB_SPRING} aria-hidden="true" className="pointer-events-none absolute inset-0 rounded-lg" style={{ background: theme.toolbar.activeBg }} /> : null}
+                            <span className="relative z-10 flex shrink-0 items-center"><ReferencePreview reference={reference} /></span>
+                            <span className="relative z-10 min-w-0 flex-1">
+                                <span className="block font-medium">{reference.label}</span>
+                                <span className="block truncate opacity-65">{reference.text || reference.title}</span>
+                            </span>
+                        </button>
+                    );
+                })}
+            </LayoutGroup>
+        </motion.div>,
         container,
     );
 }
 
 function ReferencePreview({ reference }: { reference: CanvasResourceReference }) {
     const [failed, setFailed] = useState<string>();
-    const preview = reference.kind === "image" ? previewUrlFor(reference.storageKey) : undefined;
+    const preview = reference.kind === "image" ? previewUrlFor(reference.storageKey, reference.sourceUrl) : undefined;
     if (preview && preview !== failed) return <img src={preview} alt="" onError={() => setFailed(preview)} className="size-9 rounded-md object-cover" />;
     const Icon = reference.kind === "audio" ? Music2 : reference.kind === "video" ? Video : reference.kind === "image" ? ImageIcon : FileText;
     return (
@@ -302,7 +315,7 @@ function createReferenceChip(reference: CanvasResourceReference, theme: (typeof 
         wrapper.setAttribute("type", "button");
         wrapper.setAttribute("aria-label", `预览${reference.label}`);
         wrapper.className = "mx-px inline-flex size-6 cursor-pointer items-center justify-center overflow-hidden rounded align-middle";
-        const preview = previewUrlFor(reference.storageKey);
+        const preview = previewUrlFor(reference.storageKey, reference.sourceUrl);
         if (preview) {
             const image = document.createElement("img");
             image.src = preview;
@@ -312,13 +325,15 @@ function createReferenceChip(reference: CanvasResourceReference, theme: (typeof 
             wrapper.appendChild(image);
         } else wrapper.textContent = reference.label;
         wrapper.addEventListener("pointerdown", (event) => {
-            if (event.button !== 0) return;
-            event.preventDefault();
-            event.stopPropagation();
+            const pointerEvent = event as globalThis.PointerEvent;
+            if (pointerEvent.button !== 0) return;
+            pointerEvent.preventDefault();
+            pointerEvent.stopPropagation();
             wrapper.closest<HTMLElement>('[contenteditable="true"]')?.focus({ preventScroll: true });
         });
         wrapper.addEventListener("keydown", (event) => {
-            if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+            const keyboardEvent = event as globalThis.KeyboardEvent;
+            if (keyboardEvent.key === "Enter" || keyboardEvent.key === " ") keyboardEvent.stopPropagation();
         });
         wrapper.addEventListener("click", (event) => {
             event.preventDefault();

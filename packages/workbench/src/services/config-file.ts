@@ -47,7 +47,8 @@ export async function importAppConfig(file: File) {
     const config = data.config;
     await Promise.all([channelWrites.flush(), workspaceConfigWrites.flush()]);
     const { scripts, removedBuiltinIds } = data.callScripts;
-    await updateCallScripts(() => ({ scripts, removedBuiltinIds }));
+    const currentScripts = useCallScriptStore.getState();
+    await updateCallScripts(() => ({ scripts, removedBuiltinIds, pluginScripts: currentScripts.pluginScripts }));
     const currentGroups = useConfigStore.getState().config.channels.flatMap((channel) => channel.groups);
     void updateChannels(config.channels.map((channel) => ({ ...channel, groups: channel.groups.map((group) => {
         const current = currentGroups.find((item) => item.id === group.id);

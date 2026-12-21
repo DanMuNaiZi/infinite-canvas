@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1
+FROM node:24-bookworm-slim AS build
+WORKDIR /app
+RUN npm install --global pnpm@12.6.0
+COPY . .
+RUN --mount=type=cache,target=/pnpm/store pnpm --store-dir=/pnpm/store --filter infinite-canvas-workspace --filter @infinite-canvas/server... --filter @infinite-canvas/web... install --frozen-lockfile --ignore-scripts
+ARG VITE_CANVAS_DASHBOARD_ORIGIN
+RUN test -n "$VITE_CANVAS_DASHBOARD_ORIGIN" && pnpm --filter @infinite-canvas/web build
+RUN printf '%s\n' 'window.__RUNTIME_CONFIG__ = {};' > apps/web/dist/config.js
+
+FROM node:24-bookworm-slim
+WORKDIR /app
+ENV NODE_ENV=production PORT=3000 CANVAS_DATA_DIR=/var/lib/canvas CANVAS_WEB_ROOT=/app/apps/web/dist
+COPY --from=build /app/package.json ./package.json
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/packages ./packages
+COPY --from=build /app/apps/web/dist ./apps/web/dist
+RUN mkdir -p /var/lib/canvas && chown node:node /var/lib/canvas && chmod 700 /var/lib/canvas
+USER node
+EXPOSE 3000
+CMD ["node", "--import", "tsx", "packages/server/src/server/hosted-start.ts"]

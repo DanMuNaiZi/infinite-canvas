@@ -8,7 +8,8 @@ function deleteProject(projectId: string) {
     if (pending) return pending;
     const store = useCanvasStore.getState();
     store.beginProjectDeletion([projectId]);
-    const deletion = (async () => {
+    let deletion: Promise<void> = Promise.resolve();
+    const task = (async () => {
         try {
             const [{ stopAgentMessage }, { useAgentChatStore }] = await Promise.all([
                 import("@workbench/services/api/agent-chat"),
@@ -25,8 +26,9 @@ function deleteProject(projectId: string) {
             if (deletions.get(projectId) === deletion) deletions.delete(projectId);
         }
     })();
-    deletions.set(projectId, deletion);
-    return deletion;
+    deletion = task;
+    deletions.set(projectId, task);
+    return task;
 }
 
 export async function createProject(title: string) {

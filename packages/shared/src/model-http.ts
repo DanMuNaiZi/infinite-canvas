@@ -2,6 +2,12 @@ import { z } from "zod";
 import type { VideoTaskIdentity } from "./model-execution.js";
 import type { ModelCallUpstream } from "./model-calls.js";
 
+export const boardPaymentPreferenceSchema = z.union([
+    z.object({ mode: z.literal("first"), revision: z.null() }),
+    z.object({ mode: z.enum(["remind", "automatic"]), revision: z.string().uuid() }),
+]);
+export type BoardPaymentPreference = z.infer<typeof boardPaymentPreferenceSchema>;
+
 export const modelErrorMessages = {
     MODEL_LIST_AUTH: "无法获取模型列表，请检查分组密钥和访问权限。",
     MODEL_LIST_LIMITED: "获取模型列表的请求过于频繁或额度不足，请稍后重试。",
@@ -49,7 +55,7 @@ export type ModelErrorCode = keyof typeof modelErrorMessages;
 
 /** detail 为模型服务返回的错误说明，有则直接展示，否则展示错误码文案。 */
 export class ModelExecutionError extends Error {
-    constructor(public code: ModelErrorCode, public detail?: string) { super(detail ?? modelErrorMessages[code]); }
+    constructor(public code: ModelErrorCode, public detail?: string, public retryAfterMs?: number) { super(detail ?? modelErrorMessages[code]); }
 }
 
 export type ModelMediaInput = { url?: string; storageKey?: string };

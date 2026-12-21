@@ -1,4 +1,4 @@
-import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
+import { strFromU8, strToU8, Unzip, UnzipInflate, unzipSync, zipSync } from "fflate";
 import { z } from "zod";
 import { archiveThreadSchema, chatImageKeys, formatChatImagePrompt, isChatImageFile, type ArchiveThread } from "./chat.js";
 import { canvasDocumentSchema, pluginStandaloneWorkSchema } from "./canvas/schema/canvas.js";
@@ -123,15 +123,55 @@ async function encode(name: string, metadata: unknown, files: ArchiveFile[]) {
     return new Blob([zipSync(entries, { level: 0 })], { type: "application/zip" });
 }
 
-function decode<T extends { files: z.infer<typeof fileSchema>[] }>(bytes: Uint8Array, name: string, schema: z.ZodType<T>) {
+function unzipInstall(bytes: Uint8Array, limit: number) {
+    const files: Record<string, Uint8Array<ArrayBuffer>> = Object.create(null);
     const seen = new Set<string>();
-    const zip = unzipSync(bytes, { filter: (file) => {
+    let total = 0;
+    const unzip = new Unzip((file) => {
+        if (seen.has(file.name) || !(file.name === "install.json" || /^files\/\d+$/.test(file.name))) {
+            throw new StorageError("STORAGE_INVALID");
+        }
+        seen.add(file.name);
+        // Count entry overhead as well so empty entries cannot dominate memory.
+        total += 256;
+        if (total > limit) throw new StorageError("STORAGE_INVALID");
+        const chunks: Uint8Array[] = [];
+        let length = 0;
+        file.ondata = (error, chunk, final) => {
+            if (error) throw error;
+            length += chunk.length;
+            total += chunk.length;
+            if (total > limit) throw new StorageError("STORAGE_INVALID");
+            chunks.push(chunk);
+            if (!final) return;
+            if (file.originalSize !== undefined && length !== file.originalSize) throw new StorageError("STORAGE_INVALID");
+            const content = new Uint8Array(length);
+            let offset = 0;
+            for (const part of chunks) {
+                content.set(part, offset);
+                offset += part.length;
+            }
+            files[file.name] = content;
+        };
+        file.start();
+    });
+    unzip.register(UnzipInflate);
+    // Bound output from a single decoder call even when a ZIP header understates its size.
+    for (let offset = 0; offset < bytes.length; offset += 4096) unzip.push(bytes.subarray(offset, offset + 4096));
+    unzip.push(new Uint8Array(), true);
+    if (Object.keys(files).length !== seen.size) throw new StorageError("STORAGE_INVALID");
+    return files;
+}
+
+function decode<T extends { files: z.infer<typeof fileSchema>[] }>(bytes: Uint8Array, name: string, schema: z.ZodType<T>, unpackedLimit?: number) {
+    const seen = new Set<string>();
+    const zip = unpackedLimit === undefined ? unzipSync(bytes, { filter: (file) => {
         if (seen.has(file.name)) throw new StorageError("STORAGE_INVALID");
         seen.add(file.name); return true;
-    } });
+    } }) : unzipInstall(bytes, unpackedLimit);
     if (!zip[name]) throw new StorageError("STORAGE_INVALID");
     const data = JSON.parse(strFromU8(zip[name])) as T;
-    if (!schema.safeParse(data).success || seen.size !== data.files.length + 1) throw new StorageError("STORAGE_INVALID");
+    if (!schema.safeParse(data).success || (unpackedLimit === undefined ? seen.size : Object.keys(zip).length) !== data.files.length + 1) throw new StorageError("STORAGE_INVALID");
     const files = data.files.map(({ resource, path, bytes, mime }, index) => {
         if (path !== `files/${index}` || zip[path]?.length !== bytes) throw new StorageError("STORAGE_INVALID");
         return { resource, blob: new Blob([zip[path]], { type: mime }) };
@@ -162,9 +202,9 @@ export async function encodeArchiveInstall(install: ArchiveInstall, preferences?
     return encode("install.json", { target: install.target, files: fileTable(install.files) }, install.files);
 }
 
-export function decodeArchiveInstall(bytes: Uint8Array): ArchiveInstall {
+export function decodeArchiveInstall(bytes: Uint8Array, unpackedLimit?: number): ArchiveInstall {
     return validateArchiveData(() => {
-        const { data, files } = decode(bytes, "install.json", installation);
+        const { data, files } = decode(bytes, "install.json", installation, unpackedLimit);
         const install = { target: data.target, files };
         assertArchiveInstall(install);
         return install;

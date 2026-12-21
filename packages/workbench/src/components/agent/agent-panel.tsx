@@ -9,9 +9,10 @@ import { AgentChat } from "./agent-chat";
 import { AgentHistoryView } from "./agent-history-view";
 import { ConfigExternalAgent } from "@workbench/components/layout/config-external-agent";
 import { AgentPanelTabs } from "./agent-panel-tabs";
+import { FadeContent } from "@workbench/components/ui/react-bits";
 import { useAgentChatStore } from "@workbench/stores/use-agent-chat-store";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
-import { CANVAS_AGENT_PANEL_MOTION_MS, useAgentStore } from "@workbench/stores/use-agent-store";
+import { CANVAS_AGENT_PANEL_MOTION_MS, useAgentPanelSize, useAgentStore } from "@workbench/stores/use-agent-store";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import "./agent-panel.css";
 
@@ -23,7 +24,9 @@ export function AgentPanel() {
     const busy = useAgentStore((state) => Boolean(state.runningThreadId));
     const historyReady = useAgentChatStore((state) => state.ready && !state.storageError);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    const width = useAgentStore((state) => state.width);
+    const savedWidth = useAgentPanelSize((state) => state.width);
+    const [dragWidth, setDragWidth] = useState<number | null>(null);
+    const width = dragWidth ?? savedWidth;
     const [resizing, setResizing] = useState(false);
     const panelOpen = useAgentStore((state) => state.panelOpen);
     const panelClosing = useAgentStore((state) => state.panelClosing);
@@ -36,17 +39,23 @@ export function AgentPanel() {
         event.preventDefault();
         const startX = event.clientX;
         const startWidth = width;
+        let finalWidth = startWidth;
         const onMove = (moveEvent: PointerEvent) => {
-            setAgentState({ width: Math.min(760, Math.max(360, startWidth + startX - moveEvent.clientX)) });
+            finalWidth = Math.min(760, Math.max(360, startWidth + startX - moveEvent.clientX));
+            setDragWidth(finalWidth);
         };
         const onUp = () => {
             window.removeEventListener("pointermove", onMove);
             window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onUp);
+            if (finalWidth !== startWidth) useAgentPanelSize.setState({ width: finalWidth });
+            setDragWidth(null);
             setResizing(false);
         };
         setResizing(true);
         window.addEventListener("pointermove", onMove);
         window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
     };
 
     if (!projectId) return null;
@@ -75,7 +84,9 @@ export function AgentPanel() {
                         <PanelHeaderAction label="收起面板" onClick={() => useAgentStore.getState().closePanel()}><PanelRightClose className="size-4" /></PanelHeaderAction>
                     </>}
                 />
-                {activeTab === "chat" ? <AgentChat key={projectId} /> : activeTab === "history" ? <AgentHistoryView /> : <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-5"><p className="text-center text-sm font-medium">让 Codex、Claude Code 等 Agent 连接并操作这张画布</p><ConfigExternalAgent /></div>}
+                <FadeContent key={activeTab} y={5} duration={0.18} className="flex min-h-0 flex-1 flex-col">
+                    {activeTab === "chat" ? <AgentChat key={projectId} /> : activeTab === "history" ? <AgentHistoryView /> : <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-5"><p className="text-center text-sm font-medium">让 Codex、Claude Code 等 Agent 连接并操作这张画布</p><ConfigExternalAgent /></div>}
+                </FadeContent>
             </motion.aside>
         </motion.div>
     );

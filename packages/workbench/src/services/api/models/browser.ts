@@ -1,15 +1,40 @@
 import { network } from "@workbench/services/network/runtime";
-import { executeModel } from "@infinite-canvas/model-runtime/execute";
+import { assertCallScript, executeModel } from "@infinite-canvas/model-runtime/execute";
 import type { ModelCall } from "@infinite-canvas/shared/model-execution";
 import { useCallScriptStore } from "@workbench/stores/use-call-script-store";
 import { createBrowserScriptHost } from "../model-plugin";
 import type { ModelAdapter, ModelRequestOptions } from "./types";
 import { observeModels } from "./observe";
 import { ModelExecutionError, modelErrorMessages, type ModelMediaInput } from "@infinite-canvas/shared/model-http";
-import { imageToDataUrl } from "@workbench/services/image-storage";
+import { blobToDataUrl, hostedGalleryPath, imageToDataUrl, readImageBlob } from "@workbench/services/image-storage";
 import { readMediaBlob } from "@workbench/services/file-storage";
+import { fetchHostedModel, isHostedCanvas, isHostedGrokVideo } from "@workbench/lib/hosted-session";
 
-type ModelReference = { kind: "image"; media: ModelMediaInput } | { kind: "media"; media: ModelMediaInput; temporaryUrls: Map<string, Blob> };
+type ModelReference = { kind: "image"; media: ModelMediaInput; grokVideo?: boolean } | { kind: "media"; media: ModelMediaInput; temporaryUrls: Map<string, Blob> };
+
+// Grok 视频将参考图内联到 JSON。只替换发送给模型的副本，保留原尺寸和透明像素。
+async function grokVideoImage(blob: Blob, signal?: AbortSignal) {
+    if (blob.type !== "image/png") return blob;
+    const bitmap = await createImageBitmap(blob);
+    const canvas = document.createElement("canvas");
+    try {
+        signal?.throwIfAborted();
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const context = canvas.getContext("2d");
+        if (!context) return blob;
+        context.drawImage(bitmap, 0, 0);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        for (let alpha = 3; alpha < pixels.length; alpha += 4) {
+            if (pixels[alpha] !== 255) return blob;
+        }
+        const jpeg = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.86));
+        return jpeg && jpeg.size > 0 && jpeg.size < blob.size ? jpeg : blob;
+    } finally {
+        bitmap.close();
+        canvas.width = 0;
+    }
+}
 
 async function readReferences(references: ModelReference[], signal?: AbortSignal) {
     signal?.throwIfAborted();
@@ -17,7 +42,13 @@ async function readReferences(references: ModelReference[], signal?: AbortSignal
         signal?.throwIfAborted();
         const { media } = reference;
         let url = media.url;
-        if (media.storageKey) {
+        const localImage = media.storageKey || url?.startsWith("data:image/png") || url?.startsWith("blob:") || !!url && !!hostedGalleryPath(url);
+        if (reference.kind === "image" && reference.grokVideo && localImage) {
+            const original = await readImageBlob(media.storageKey, url, { signal });
+            const image = await grokVideoImage(original, signal).catch(() => original);
+            signal?.throwIfAborted();
+            url = await blobToDataUrl(image);
+        } else if (media.storageKey || url && hostedGalleryPath(url)) {
             if (reference.kind === "image") url = await imageToDataUrl(media, { signal });
             else {
                 const blob = await readMediaBlob(media.storageKey, media.url, { signal });
@@ -47,7 +78,7 @@ export function createBrowserModels(): ModelAdapter {
     return observeModels({
         async fetchText(config, protocol, url, init) {
             const target = network.url(url);
-            try { return await fetch(target, init); }
+            try { return await (isHostedCanvas ? fetchHostedModel : fetch)(target, init); }
             catch (error) {
                 if (init?.signal?.aborted) throw error;
                 throw new Error(target === url ? "TEXT_NETWORK_FAILED" : "TEXT_PROXY_FAILED", { cause: error });
@@ -56,7 +87,7 @@ export function createBrowserModels(): ModelAdapter {
         async generateImages({ call, images, ...request }, options) {
             return executeModel({ ...browserRun(call, options), ...request, action: "image", inputs: async (signal) => ({
                 images: await readReferences(images.map((media) => ({ media, kind: "image" as const })), signal),
-            }) }, createBrowserScriptHost(options?.signal));
+            }) }, createBrowserScriptHost(options?.signal, options?.target, "image", options?.imageBatch));
         },
         async generateText({ call, messages }, { signal, onEvent }) {
             return executeModel({ ...browserRun(call, { signal }), action: "text", onDelta: (text) => onEvent({ type: "text", text }), inputs: async (signal) => {
@@ -72,8 +103,9 @@ export function createBrowserModels(): ModelAdapter {
             const temporaryUrls = new Map<string, Blob>();
             try {
                 const submission = await executeModel({ ...browserRun(call, options), ...request, action: "video", inputs: async (signal) => {
+                    const grokVideo = isHostedCanvas && call.scriptId === "grok-video-generations";
                     const sources = await readReferences([
-                        ...images.map((media) => ({ media, kind: "image" as const })),
+                        ...images.map((media) => ({ media, kind: "image" as const, grokVideo })),
                         ...(videos?.map((media) => ({ media, kind: "media" as const, temporaryUrls })) ?? []),
                         ...(audios?.map((media) => ({ media, kind: "media" as const, temporaryUrls })) ?? []),
                     ], signal);
@@ -83,13 +115,40 @@ export function createBrowserModels(): ModelAdapter {
                 if ("id" in submission) return submission;
                 const inputBlob = submission.result.url && temporaryUrls.get(submission.result.url);
                 return inputBlob ? { result: { blob: inputBlob } } : submission;
+            } catch (error) {
+                if (isHostedGrokVideo(call.scriptId) && error instanceof ModelExecutionError &&
+                    (error.code === "MODEL_NOT_FOUND" || error.code === "MODEL_BUSY") &&
+                    (!error.detail || error.detail === "Task request failed")) {
+                    throw new ModelExecutionError(error.code, `Grok 视频提交失败，请联系管理员检查 ${call.model} 的分组、xAI 任务渠道及上游状态。`);
+                }
+                throw error;
             } finally {
                 for (const url of temporaryUrls.keys()) URL.revokeObjectURL(url);
             }
         },
         async queryVideoTask({ call, taskId }, options) {
+            if (isHostedCanvas) assertCallScript(useCallScriptStore.getState(), call, "video");
             const state = await executeModel({ ...browserRun(call, options), action: "video-query", taskId }, createBrowserScriptHost(options?.signal));
-            return state.status === "failed" ? { status: "failed", error: state.message ?? modelErrorMessages.MODEL_TASK_FAILED } : state;
+            if (state.status === "failed") return { status: "failed", error: state.message ?? modelErrorMessages.MODEL_TASK_FAILED };
+            if (state.status !== "completed" || !state.result.url || !isHostedGrokVideo(call.scriptId)) return state;
+
+            // 脚本确认成片通过审核后，按当前账号和公开任务号下载，避免保存临时跨域链接。
+            try {
+                const response = await fetchHostedModel(`/v1/videos/${encodeURIComponent(taskId)}/content`, { signal: options?.signal });
+                if (!response.ok) {
+                    await response.body?.cancel();
+                    throw new ModelExecutionError("MODEL_RESULT_MISSING", `视频下载失败（HTTP ${response.status}），请稍后查询原任务。`);
+                }
+                const blob = await response.blob();
+                if (!blob.size || !(blob.type.startsWith("video/") || blob.type === "application/octet-stream")) {
+                    throw new ModelExecutionError("MODEL_RESULT_MISSING");
+                }
+                return { status: "completed", result: { blob } };
+            } catch (error) {
+                options?.signal?.throwIfAborted();
+                if (error instanceof ModelExecutionError) throw error;
+                throw new ModelExecutionError("MODEL_NETWORK", "视频下载中断，请稍后查询原任务。");
+            }
         },
     });
 }

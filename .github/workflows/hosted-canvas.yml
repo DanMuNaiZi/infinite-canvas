@@ -1,0 +1,96 @@
+name: Publish hosted account canvas
+
+on:
+  push:
+    branches:
+      - codex/canvas-parallel-3001
+      - codex/canvas-sync-upstream-20261221
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/danmunaizi/infinite-canvas
+      DASHBOARD: https://aaawinn.xyz
+      CANVAS: https://www.aaawinn.xyz
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the hosted workspace image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.hosted
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+          build-args: VITE_CANVAS_DASHBOARD_ORIGIN=${{ env.DASHBOARD }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=hosted-workspace
+          cache-to: type=gha,mode=max,scope=hosted-workspace
+      - name: Verify account isolation and model requests
+        run: docker run --rm --network none --entrypoint node "$IMAGE:sha-$GITHUB_SHA" --import tsx --test packages/server/src/server/hosted.test.ts packages/server/src/server/prompt-draw.test.ts
+      - name: Start the published entry point
+        shell: bash
+        run: |
+          set -euo pipefail
+          id=$(docker run -d -p 127.0.0.1::3000 \
+            -e "CANVAS_DASHBOARD_ORIGIN=$DASHBOARD" -e "CANVAS_ORIGIN=$CANVAS" \
+            -e CANVAS_NEW_API_URL=http://new-api:3000 \
+            -e CANVAS_INTERNAL_SECRET=ci-fixture-only-internal-secret-0123456789abcdef \
+            "$IMAGE:sha-$GITHUB_SHA")
+          trap 'docker rm -f "$id" >/dev/null' EXIT
+          endpoint="http://$(docker port "$id" 3000/tcp)"
+          if ! curl --retry 12 --retry-all-errors --retry-delay 1 -fsS "$endpoint/health" -o "$RUNNER_TEMP/canvas-health.json"; then
+            docker logs "$id"
+            exit 1
+          fi
+          jq -e '.ok == true' "$RUNNER_TEMP/canvas-health.json"
+          curl -fsS "$endpoint/api/hosted/config" | jq -e --arg site "$DASHBOARD" --arg origin "$CANVAS" '.dashboardOrigin == $site and .canvasOrigin == $origin'
+          curl -fsS -D - -o /dev/null "$endpoint/canvas" | grep -Fi "frame-ancestors $DASHBOARD;"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$endpoint/api/hosted/me")" = 401
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$endpoint/api/canvas/boards")" = 401
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish tested image
+        run: |
+          docker push "$IMAGE:sha-$GITHUB_SHA"
+          docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:canvas-account-3001"
+          docker push "$IMAGE:canvas-account-3001"
+
+  model-relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Test and publish the primary gateway relay
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/newapi/parallel-3001/relay
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/danmunaizi/infinite-canvas:relay-3001-${{ github.sha }}
+            ghcr.io/danmunaizi/infinite-canvas:primary-relay-3001
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}

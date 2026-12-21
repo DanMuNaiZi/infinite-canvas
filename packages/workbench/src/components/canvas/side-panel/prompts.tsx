@@ -1,13 +1,16 @@
 import { useMemo, useState, type ComponentProps } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import { ListEmpty } from "@workbench/components/ui/list-empty";
+import { MOTION_EASE, Skeleton } from "@workbench/components/ui/react-bits";
 import { toast } from "sonner";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { SidePanelSearch } from "./search";
 import { useQuery } from "@tanstack/react-query";
-import { BookOpen, ChevronRight, Eye, FileText, LoaderCircle, Plus } from "lucide-react";
+import { BookOpen, ChevronRight, Dice5, Eye, FileText, Plus } from "lucide-react";
 import type { PluginCanvasSideTab } from "@infinite-canvas/plugin-sdk";
 import { canvasInsertAsset } from "@infinite-canvas/plugin-sdk/builtin";
 import { getPluginErrorMessage } from "@infinite-canvas/shared/plugins";
+import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { cn } from "@infinite-canvas/plugin-sdk/ui/utils";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { runPluginCallback } from "@workbench/lib/plugins/runtime";
@@ -15,6 +18,8 @@ import { PromptDetailDialog } from "@workbench/components/prompts/prompt-detail-
 import { fetchSourcePrompts, type Prompt } from "@workbench/services/api/prompts";
 import { usePromptSourceStore } from "@workbench/stores/use-prompt-source-store";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
+import { CanvasPromptDrawDialog } from "../canvas-prompt-draw";
+import { usePromptDrawAccess } from "@workbench/lib/prompt-draw";
 
 export function CanvasPromptsTab({ ctx, view }: ComponentProps<PluginCanvasSideTab["Content"]>) {
     const sources = usePromptSourceStore((state) => state.sources);
@@ -22,6 +27,8 @@ export function CanvasPromptsTab({ ctx, view }: ComponentProps<PluginCanvasSideT
     const [keyword, setKeyword] = useState("");
     const [expanded, setExpanded] = useState<Record<string, boolean>>({});
     const [detail, setDetail] = useState<Prompt | null>(null);
+    const [drawOpen, setDrawOpen] = useState(false);
+    const drawAccess = usePromptDrawAccess();
     const copyPrompt = async (prompt: string) => {
         if (ctx.signal.aborted) return;
         try {
@@ -37,11 +44,21 @@ export function CanvasPromptsTab({ ctx, view }: ComponentProps<PluginCanvasSideT
         catch (error) { if (!ctx.signal.aborted) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error); }
     };
     return <div className="flex h-full flex-col">
+        {drawAccess ? <div className="px-3 pb-2 pt-1">
+            <Button type="button" variant="ghost" onClick={() => setDrawOpen(true)} className="w-full justify-start px-2">
+                <Dice5 className="size-4" />提示词抽卡
+            </Button>
+        </div> : null}
         <div className="px-3 pb-2.5 pt-1"><SidePanelSearch placeholder="搜索提示词" value={keyword} onChange={setKeyword} /></div>
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3"><div className="space-y-1">
             {enabledSources.length ? enabledSources.map((source) => <PromptSourceGroup key={source.id} sourceId={source.id} sourceName={source.name} keyword={keyword} open={!!expanded[source.id]} onToggle={() => setExpanded((previous) => ({ ...previous, [source.id]: !previous[source.id] }))} onInsert={insertPrompt} onView={(item) => { if (!ctx.signal.aborted) setDetail(item); }} />) : <ListEmpty text="暂无提示词" className="pt-12" />}
         </div></div>
         <PromptDetailDialog prompt={detail} onClose={() => setDetail(null)} onCopy={(prompt) => void copyPrompt(prompt)} />
+        <CanvasPromptDrawDialog open={drawOpen} onClose={() => setDrawOpen(false)} onInsert={async (prompt) => {
+            if (ctx.signal.aborted) return;
+            await ctx.commands.execute(canvasInsertAsset, { asset: { kind: "text", content: prompt, title: "抽卡提示词" }, position: view.getCenter() }, { scope: ctx.scope });
+            if (!ctx.signal.aborted) setDrawOpen(false);
+        }} />
     </div>;
 }
 
@@ -58,11 +75,27 @@ function PromptSourceGroup({ sourceId, sourceName, keyword, open, onToggle, onIn
         <button type="button" onClick={onToggle} className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1.5 text-left text-xs font-semibold opacity-75 transition hover:opacity-100">
             <ChevronRight className={cn("size-3.5 transition-transform", showResults && "rotate-90")} /><BookOpen className="size-3.5" /><span className="min-w-0 flex-1 truncate">{sourceName}</span>{showResults && query.isSuccess ? <span className="opacity-50">{filtered.length}</span> : null}
         </button>
-        {showResults ? <div className="px-1 pb-2 pt-1">
-            {query.isLoading ? <div className="flex justify-center py-6"><LoaderCircle role="status" aria-label="正在加载提示词" className="size-4 animate-spin" /></div> : query.isError ? <button type="button" onClick={() => void query.refetch()} className="block w-full py-4 text-center text-xs text-red-500 opacity-80 transition hover:opacity-100">加载失败，点击重试</button> : filtered.length ? <div className="space-y-1.5">
-                {filtered.map((item) => <PromptRow key={item.id} item={item} onInsert={() => void onInsert(item)} onView={() => onView(item)} />)}
-            </div> : <div className="py-4 text-center text-xs opacity-40">{keyword ? "无匹配提示词" : "该来源暂无提示词"}</div>}
-        </div> : null}
+        <AnimatePresence initial={false}>
+            {showResults ? <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: "auto" }}
+                exit={{ opacity: 0, height: 0 }}
+                transition={{ duration: 0.2, ease: MOTION_EASE }}
+                className="overflow-hidden px-1 pb-2 pt-1"
+            >
+                {query.isLoading ? <div role="status" aria-label="正在加载提示词" className="space-y-2 py-1">
+                    {Array.from({ length: 4 }, (_, index) => <div key={index} className="flex items-center gap-2.5 px-2 py-1">
+                        <Skeleton className="size-10 shrink-0 rounded-md" />
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                            <Skeleton className="h-3.5 w-3/4 rounded" />
+                            <Skeleton className="h-3 w-1/2 rounded" />
+                        </div>
+                    </div>)}
+                </div> : query.isError ? <button type="button" onClick={() => void query.refetch()} className="block w-full py-4 text-center text-xs text-red-500 opacity-80 transition hover:opacity-100">加载失败，点击重试</button> : filtered.length ? <div className="space-y-1.5">
+                    {filtered.map((item) => <PromptRow key={item.id} item={item} onInsert={() => void onInsert(item)} onView={() => onView(item)} />)}
+                </div> : <div className="py-4 text-center text-xs opacity-40">{keyword ? "无匹配提示词" : "该来源暂无提示词"}</div>}
+            </motion.div> : null}
+        </AnimatePresence>
     </div>;
 }
 

@@ -1,7 +1,7 @@
-import { useCallback, useContext, useEffect, useId, useLayoutEffect, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link, useLocation, useMatch } from "react-router-dom";
-import { Puzzle } from "lucide-react";
+import { Puzzle, Settings2 } from "lucide-react";
 import type { PluginLayout, PluginLayoutProps } from "@infinite-canvas/plugin-sdk";
 import { layouts, pages } from "@infinite-canvas/plugin-sdk/builtin";
 import type { RegisteredContribution, ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
@@ -15,15 +15,20 @@ import { AppTopNav } from "@workbench/components/layout/app-top-nav";
 import { StorageNotice } from "@workbench/components/layout/storage-notice";
 import { UserStatusActions } from "@workbench/components/layout/user-status-actions";
 import { PluginBoundary } from "@workbench/components/plugins/plugin-contributions";
-import { NavigationCatalogContext, NavigationContext } from "@workbench/constant/navigation-tools";
+import { NavigationCatalogContext, NavigationContext, workbenchHomePath } from "@workbench/constant/navigation-tools";
 import { getPluginContributions } from "@workbench/lib/plugins/runtime";
 import { createLayoutViewScope, getSelectedLayout } from "@workbench/lib/plugins/layout";
 import { resolveNavigation } from "@workbench/lib/plugins/navigation";
 import { workspaceBinding } from "@workbench/lib/plugins/registry";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
 import { usePluginViewScope } from "@workbench/hooks/use-plugin-view-scope";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
+import { getBoardStatus, hostedBoardScope, subscribeBoardStatus } from "@workbench/lib/shared-boards";
+import { adminBoardListQuery } from "@workbench/lib/shared-boards";
+import { useQuery } from "@tanstack/react-query";
+import { BoardPaymentDialog } from "@workbench/pages/canvas/shared-boards";
 
-const brand = <Link to="/" className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-base font-medium tracking-tight">
+const brand = <Link to={workbenchHomePath} className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-base font-medium tracking-tight">
     <span className="size-5 bg-current" style={{ mask: "url(/logo.svg) center / contain no-repeat" }} />无限画布
 </Link>;
 
@@ -55,6 +60,14 @@ export default function UserLayout({ children }: { children: ReactNode }) {
     const tools = useContext(NavigationContext);
     const { pathname } = useLocation();
     const canvas = useMatch("/canvas/:id");
+    const board = useSyncExternalStore(subscribeBoardStatus, getBoardStatus);
+    const adminBoards = useQuery({ ...adminBoardListQuery, enabled: isHostedCanvas && board.siteAdmin === true });
+    const scoped = hostedBoardScope();
+    const adminPromptDraw = pathname === "/admin/prompt-draw";
+    useEffect(() => {
+        if (!scoped || adminPromptDraw || canvas?.params.id === scoped) return;
+        location.replace(pathname === "/" ? workbenchHomePath : pathname);
+    }, [adminPromptDraw, canvas?.params.id, pathname, scoped]);
     const extension = useMatch("/extensions/:pageId");
     usePluginStore((state) => state.revision);
     usePluginStore((state) => state.layoutSelection);
@@ -65,6 +78,9 @@ export default function UserLayout({ children }: { children: ReactNode }) {
         id: slug, title: label, to: `/${slug}`, active: pathname.split("/")[1] === slug,
         icon: <Icon className="size-4" />,
     }));
+    if (adminBoards.data?.siteAdmin) {
+        catalog.push({ id: "admin-prompt-draw", title: "抽卡管理", to: "/admin/prompt-draw", active: pathname === "/admin/prompt-draw", icon: <Settings2 className="size-4" /> });
+    }
     for (const { item, entry } of binding ? getPluginContributions(pages, binding) : []) {
         if (!item.navigation) continue;
         const to = `/extensions/${encodeURIComponent(entry.id)}`;
@@ -77,10 +93,10 @@ export default function UserLayout({ children }: { children: ReactNode }) {
     const navigation = <AppTopNav items={items} brand={brand} actions={actions} />;
     const sidebar = !canvas;
     const [isDesktop, setIsDesktop] = useState(() => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(min-width: 64rem)").matches);
-    const [sidebarCollapsed, setSidebarCollapsed] = useState(() => typeof window !== "undefined" && localStorage.getItem("workbench-sidebar-collapsed") === "1");
+    const [sidebarCollapsed, setSidebarCollapsed] = useState(() => !isHostedCanvas && typeof window !== "undefined" && localStorage.getItem("workbench-sidebar-collapsed") === "1");
     const toggleSidebar = () => setSidebarCollapsed((value) => {
         const next = !value;
-        try { localStorage.setItem("workbench-sidebar-collapsed", next ? "1" : "0"); } catch { /* 本地偏好不可写时只影响下次打开 */ }
+        if (!isHostedCanvas) try { localStorage.setItem("workbench-sidebar-collapsed", next ? "1" : "0"); } catch { /* 本地偏好不可写时只影响下次打开 */ }
         return next;
     });
     useEffect(() => {
@@ -98,6 +114,8 @@ export default function UserLayout({ children }: { children: ReactNode }) {
         return element;
     });
     const mount = useCallback((slot: HTMLDivElement | null) => { if (slot) slot.appendChild(pageRoot); }, [pageRoot]);
+    // 离开共享画板时先重建个人工作区，避免用共享画板的存储加载个人页面。
+    if (scoped && !adminPromptDraw && canvas?.params.id !== scoped) return null;
     const page = <div ref={mount} className="h-full min-h-0 min-w-0 flex-1 overflow-hidden" />;
     const standard = <div className="flex h-full min-h-0 min-w-0">
         {sidebar && isDesktop ? <AppSidebar items={items} brand={brand} collapsed={sidebarCollapsed} onToggle={toggleSidebar} /> : null}
@@ -115,8 +133,11 @@ export default function UserLayout({ children }: { children: ReactNode }) {
             </div>
             {createPortal(children, pageRoot)}
             <StorageNotice>{(noticeOpen) => <AppConfigModal noticeOpen={noticeOpen} />}</StorageNotice>
-            <CanvasMcpBridge />
-            <AgentPanel />
+            {(!scoped || (board.role && board.role !== "viewer" && !board.unavailable)) && <>
+                <CanvasMcpBridge />
+                <AgentPanel />
+            </>}
+            {scoped && <BoardPaymentDialog />}
         </div>
     </NavigationCatalogContext.Provider>;
 }

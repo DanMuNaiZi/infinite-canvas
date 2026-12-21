@@ -3,6 +3,7 @@ import { nanoid } from "nanoid";
 import { storage } from "@workbench/services/storage/runtime";
 import { builtinCallScripts } from "@infinite-canvas/model-runtime/call-scripts/builtin";
 import type { CallScript } from "@infinite-canvas/shared/models";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 
 type ScriptDirectory = {
     scripts: CallScript[];
@@ -10,6 +11,7 @@ type ScriptDirectory = {
     /** 由已启用插件贡献、只读；同时保存给本地服务校验调用。 */
     pluginScripts: CallScript[];
 };
+type ScriptDirectoryUpdate = Pick<ScriptDirectory, "scripts" | "removedBuiltinIds"> & Partial<Pick<ScriptDirectory, "pluginScripts">>;
 
 type CallScriptStore = ScriptDirectory & {
     save: (script: CallScript) => Promise<void>;
@@ -20,10 +22,16 @@ type CallScriptStore = ScriptDirectory & {
 
 const directoryKey = "infinite-canvas:call_scripts";
 
-export function updateCallScripts(change: (current: ScriptDirectory) => ScriptDirectory): Promise<void> {
+export function updateCallScripts(change: (current: ScriptDirectory) => ScriptDirectoryUpdate): Promise<void> {
+    if (isHostedCanvas) return Promise.reject(new Error("CANVAS_CUSTOM_SCRIPT_DISABLED"));
     const saved = callScriptsSaved.catch(() => callScriptsReady).then(async () => {
         const current = useCallScriptStore.getState();
-        const next = { pluginScripts: current.pluginScripts, ...change(current) };
+        const changed = change(current);
+        const next: ScriptDirectory = {
+            scripts: changed.scripts,
+            removedBuiltinIds: changed.removedBuiltinIds,
+            pluginScripts: changed.pluginScripts ?? current.pluginScripts,
+        };
         await storage.state.setItem(directoryKey, JSON.stringify({ state: next, version: 1 }));
         useCallScriptStore.setState(next);
     });
@@ -54,10 +62,14 @@ export const useCallScriptStore = create<CallScriptStore>(() => ({
     }),
 }));
 
-export const callScriptsReady = storage.state.getItem<string>(directoryKey).then((value) => {
+export const callScriptsReady = (isHostedCanvas ? Promise.resolve(null) : storage.state.getItem<string>(directoryKey)).then((value) => {
     if (!value) return;
-    const record = JSON.parse(value) as { state: ScriptDirectory; version: number };
-    if (record.version === 1) useCallScriptStore.setState(record.state);
+    const record = JSON.parse(value) as { state: Partial<ScriptDirectory>; version: number };
+    if (record.version === 1) useCallScriptStore.setState({
+        scripts: record.state.scripts ?? [],
+        removedBuiltinIds: record.state.removedBuiltinIds ?? [],
+        pluginScripts: record.state.pluginScripts ?? [],
+    });
 });
 export let callScriptsSaved = callScriptsReady;
 

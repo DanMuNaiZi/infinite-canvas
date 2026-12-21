@@ -47,7 +47,7 @@ export function usePluginMenu(target: PluginMenuTarget, defaults: PluginMenuItem
         const owner = contentOwners.get(item);
         if (!owner) return null;
         return <PluginBoundary key={`${targetKey}:${item.id}`} resetKey={owner} pluginId={owner.entry.pluginId} contributionId={`${owner.entry.point}/${owner.entry.id}/${item.id}`} callbackName="Content" fallback={<></>}>
-            <MenuItemContentView item={item} owner={owner} parentBinding={parentBinding} target={readonlySnapshot(target)} theme={readonlySnapshot(theme)} />
+            <MenuItemContentView item={item} owner={owner} parentBinding={parentBinding} target={readonlySnapshot(target) as PluginMenuTarget} theme={readonlySnapshot(theme)} />
         </PluginBoundary>;
     };
     const renderItemContent = (item: PluginMenuItem) => renderBoundItemContent(item, binding);

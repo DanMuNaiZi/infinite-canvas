@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { storage } from "@workbench/services/storage/runtime";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 
 export const canvasMcpClientId = crypto.randomUUID();
 
@@ -14,7 +15,7 @@ type CanvasMcpStore = {
 };
 
 export const useCanvasMcpStore = create<CanvasMcpStore>()((set) => ({
-    enabled: storage.kind === "server",
+    enabled: storage.kind === "server" && !isHostedCanvas,
     connected: false,
     error: "",
     setState: (patch) => set(patch),

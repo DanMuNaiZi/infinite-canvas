@@ -7,24 +7,25 @@ import { Button as SettingsButton } from "@infinite-canvas/plugin-sdk/ui/button"
 import { Input as SettingsInput } from "@infinite-canvas/plugin-sdk/ui/input";
 import { ChevronRight, CircleAlert, CircleX, CodeXml, LoaderCircle, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@infinite-canvas/plugin-sdk/ui/select";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { ModelIcon } from "@workbench/components/model-icon";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { defaultCallScriptId, detectChannelModel } from "@workbench/lib/model-utils";
 import { channels } from "@workbench/services/channels/runtime";
-import { channelWrites, createModelGroup, useConfigStore } from "@workbench/stores/use-config-store";
+import { channelWrites, configureHostedModels, createModelGroup, useConfigStore } from "@workbench/stores/use-config-store";
 import { listCallScripts, useCallScriptStore } from "@workbench/stores/use-call-script-store";
 import { modelCapabilities } from "@infinite-canvas/shared/models";
 import { ModelCallSelectModal } from "./model-call-select-modal";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 import { ModelSelectModal, type FetchedModelList } from "./model-select-modal";
 import { ChannelRemoveConfirmation } from "./channel-remove-confirmation";
 import { ChannelSegments } from "./channel-segments";
 import { SettingsPasswordInput } from "./settings-network-controls";
 import styles from "./app-config-modal.module.css";
 
-export function ChannelEditorPanel({ channel, groupId, onChange, newChannel, sponsors }: { channel: ModelChannel; groupId?: string; onChange: (channel: ModelChannel) => void; newChannel?: boolean; sponsors?: ReactNode }) {
+export function ChannelEditorPanel({ channel, groupId, onChange, newChannel }: { channel: ModelChannel; groupId?: string; onChange: (channel: ModelChannel) => void; newChannel?: boolean }) {
     usePluginStore((state) => state.revision);
     const savedScripts = useCallScriptStore((state) => state.scripts);
     const removedBuiltinIds = useCallScriptStore((state) => state.removedBuiltinIds);
@@ -99,6 +100,15 @@ export function ChannelEditorPanel({ channel, groupId, onChange, newChannel, spo
         request.current = controller;
         setLoading(true);
         try {
+            if (isHostedCanvas) {
+                const count = await configureHostedModels(controller.signal);
+                if (controller.signal.aborted) return;
+                setSearch("");
+                setSelected(new Set());
+                if (count) toast.success(`已为当前账号配置 ${count} 个本站模型`, workbenchMessageOptions.success);
+                else toast.info("当前账号暂无可用模型，请在主站核对令牌与模型权限。", workbenchMessageOptions.info);
+                return;
+            }
             await channelWrites.flush();
             const models = [...new Set(await channels.listModels(channel, group!, listFormat, controller.signal))];
             if (controller.signal.aborted) return;
@@ -111,7 +121,11 @@ export function ChannelEditorPanel({ channel, groupId, onChange, newChannel, spo
                 toast.success(`已拉取 ${models.length} 个模型`, workbenchMessageOptions.success);
             }
         } catch (error) {
-            if (!controller.signal.aborted) toast.error(error instanceof ModelExecutionError ? modelErrorMessages[error.code] : error instanceof StorageError ? error.message : modelErrorMessages.MODEL_LIST_FAILED, workbenchMessageOptions.error);
+            if (controller.signal.aborted) return;
+            const message = isHostedCanvas && error instanceof ModelExecutionError && error.code === "MODEL_LIST_AUTH"
+                ? "当前账号无权读取模型。请在主站核对个人令牌及其模型权限，再重新打开画布。"
+                : error instanceof ModelExecutionError ? modelErrorMessages[error.code] : error instanceof StorageError ? error.message : modelErrorMessages.MODEL_LIST_FAILED;
+            toast.error(message, workbenchMessageOptions.error);
         } finally {
             if (!controller.signal.aborted) setLoading(false);
         }
@@ -136,13 +150,13 @@ export function ChannelEditorPanel({ channel, groupId, onChange, newChannel, spo
             </SelectContent>
         </Select>
     </div>;
-    const fetchControl = <SettingsButton ref={fetchButton} type="button" className="shrink-0" variant="ghost" aria-disabled={loading} aria-busy={loading} onClick={(event) => { if (!loading) void fetchModels(event.currentTarget); }}>
-        {loading ? <LoaderCircle aria-hidden className="size-4 animate-spin" /> : <RefreshCw aria-hidden className="size-4" />}拉取模型列表
+    const fetchControl = <SettingsButton ref={fetchButton} type="button" className="shrink-0" variant={isHostedCanvas ? "default" : "ghost"} disabled={loading} aria-busy={loading} onClick={(event) => { if (!loading) void fetchModels(event.currentTarget); }}>
+        {loading ? <LoaderCircle aria-hidden className="size-4 animate-spin" /> : <RefreshCw aria-hidden className="size-4" />}{isHostedCanvas ? "一键配置本站模型" : "拉取模型列表"}
     </SettingsButton>;
 
     return (
         <div className="flex h-full min-h-0 flex-col">
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4">
+            <fieldset disabled={isHostedCanvas && loading} className="m-0 flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto border-0 p-4">
                 {newChannel ? (
                     <div className="channel-models settings-network generation-workspace-controls flex min-h-0 flex-1 flex-col gap-4 max-lg:flex-none">
                         <div className="flex flex-wrap items-end gap-3">
@@ -150,18 +164,17 @@ export function ChannelEditorPanel({ channel, groupId, onChange, newChannel, spo
                             {formatControl}
                             {fetchControl}
                         </div>
-                        {sponsors}
                     </div>
                 ) : group ? (
                     <div className="channel-models settings-network generation-workspace-controls flex min-h-0 flex-1 flex-col gap-4 max-lg:flex-none">
                         <>
-                            <div className="channel-connection settings-network generation-workspace-controls grid min-w-0 shrink-0 items-start gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+                            {!isHostedCanvas && <div className="channel-connection settings-network generation-workspace-controls grid min-w-0 shrink-0 items-start gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
                                 <label className="grid min-w-0 gap-1.5 text-xs font-medium">
                                     <span className="flex h-6 items-center">分组名称</span>
                                     <SettingsInput className="settings-network-field text-sm! font-normal!" value={group.name} onChange={(event) => patchGroup({ name: event.target.value })} placeholder="例如：个人账号、团队账号" />
                                 </label>
                                 {keyField}
-                            </div>
+                            </div>}
                             {group.models.length ? <div className="mt-2 flex shrink-0 flex-wrap items-center gap-3">
                                 <span className="shrink-0 text-sm font-semibold">分组模型 <span className="ml-1 text-xs font-normal text-(--channel-secondary)">{group.models.length}</span></span>
                                 <label className="flex shrink-0 items-center gap-2 pr-2 has-disabled:text-muted-foreground">
@@ -182,10 +195,12 @@ export function ChannelEditorPanel({ channel, groupId, onChange, newChannel, spo
                                 </div>
                             </div> : null}
                             <div className="flex shrink-0 flex-wrap items-center gap-3">
-                                <SettingsInput className="settings-network-field min-w-0 flex-1" aria-label="输入模型名称" value={manual} onChange={(event) => setManual(event.target.value)}
-                                    onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) addManual(); }} placeholder="输入模型名称" />
-                                <SettingsButton type="button" className="shrink-0" variant="ghost" disabled={!manual} onClick={addManual}><Plus aria-hidden className="size-4" />增加模型</SettingsButton>
-                                {formatControl}
+                                {!isHostedCanvas && <>
+                                    <SettingsInput className="settings-network-field min-w-0 flex-1" aria-label="输入模型名称" value={manual} onChange={(event) => setManual(event.target.value)}
+                                        onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) addManual(); }} placeholder="输入模型名称" />
+                                    <SettingsButton type="button" className="shrink-0" variant="ghost" disabled={!manual} onClick={addManual}><Plus aria-hidden className="size-4" />增加模型</SettingsButton>
+                                    {formatControl}
+                                </>}
                                 {fetchControl}
                             </div>
                             {group.models.length ? <div className="thin-scrollbar grid min-h-0 min-w-0 flex-1 content-start gap-2 overflow-auto overscroll-contain">
@@ -210,11 +225,11 @@ export function ChannelEditorPanel({ channel, groupId, onChange, newChannel, spo
                                         </article>
                                     );
                                 }) : <div className="py-8 text-center text-xs text-(--channel-secondary)">没有匹配的模型，请调整搜索词。</div>}
-                            </div> : <div className="py-6 text-center text-xs text-(--channel-secondary)">填写 API Key 后点击「拉取模型列表」，拉取到的模型会显示在这里；也可以直接输入模型名称添加。</div>}
+                            </div> : <div className="py-6 text-center text-xs text-(--channel-secondary)">{isHostedCanvas ? "暂无已配置模型。" : "填写 API Key 后点击「拉取模型列表」，拉取到的模型会显示在这里；也可以直接输入模型名称添加。"}</div>}
                         </>
                     </div>
                 ) : <div className="py-8 text-center text-sm text-(--channel-secondary)">选择或新增 Key 分组，填写密钥并管理模型。</div>}
-            </div>
+            </fieldset>
             {fetched && group ? <ModelSelectModal group={group} {...fetched} onConfirm={addModels} onClose={() => setFetched(null)} /> : null}
             {callTarget ? <ModelCallSelectModal {...callTarget} onSelect={updateModel} onClose={() => setCallTarget(null)} /> : null}
         </div>
