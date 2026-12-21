@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { CanvasDialog } from "./canvas-dialog";
 import { CanvasSegments } from "./canvas-segments";
 import { Ellipsis } from "lucide-react";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { getNodeDefinition, readNodeResource } from "@workbench/lib/canvas/node-registry";
@@ -25,7 +26,7 @@ type CanvasNodeHoverToolbarProps = {
 
 export function CanvasNodeHoverToolbar({ node, viewport, onKeep, onLeave, extraTools = [] }: CanvasNodeHoverToolbarProps) {
     const [preferences, setPreferences] = useState<ImageToolbarPreferences>(() => {
-        const stored = window.localStorage.getItem(IMAGE_TOOLBAR_PREFERENCES_KEY);
+        const stored = isHostedCanvas ? null : window.localStorage.getItem(IMAGE_TOOLBAR_PREFERENCES_KEY);
         return stored ? JSON.parse(stored) : { visibility: {}, showLabels: false };
     });
     const [draftPreferences, setDraftPreferences] = useState(preferences);
@@ -66,7 +67,7 @@ export function CanvasNodeHoverToolbar({ node, viewport, onKeep, onLeave, extraT
 
     const saveImageToolSettings = () => {
         setPreferences(draftPreferences);
-        window.localStorage.setItem(IMAGE_TOOLBAR_PREFERENCES_KEY, JSON.stringify(draftPreferences));
+        if (!isHostedCanvas) window.localStorage.setItem(IMAGE_TOOLBAR_PREFERENCES_KEY, JSON.stringify(draftPreferences));
         closeImageToolSettings();
     };
 

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { pluginJsonSchema, projectDomainDeclarationSchema, type PluginJsonValue } from "../../plugins.js";
+import { sha256 } from "../../utils/sha256.js";
 
 export enum CanvasNodeType {
     Image = "image", Text = "text", Video = "video", Audio = "audio", Group = "group",
@@ -14,6 +15,8 @@ export type CanvasGenerationMode = z.infer<typeof generationModeSchema>;
 export type CanvasImageGenerationType = "generation" | "edit";
 export const nodeImageSchema = z.object({
     id: z.string(), status: nodeStatusSchema, errorDetails: z.string().optional(), content: z.string(),
+    hostedPending: z.boolean().optional(),
+    galleryPath: z.string().optional(), sourceUrl: z.string().url().optional(),
     storageKey: z.string().optional(), naturalWidth: z.number(), naturalHeight: z.number(), bytes: z.number(), mimeType: z.string(),
 });
 export type CanvasNodeImage = z.infer<typeof nodeImageSchema>;
@@ -32,11 +35,19 @@ export const webVideoTaskSchema = z.object({
         return separator > 0 && separator + 2 < value.length;
     }),
     scriptId: z.string().min(1), script: z.string().min(1), paused: z.boolean(),
+    actorId: z.number().int().safe().positive().optional(),
 }).strict();
 export type CanvasWebVideoTask = z.infer<typeof webVideoTaskSchema>;
+export function canvasVideoIdentity(task: CanvasWebVideoTask) {
+    const { projectId, nodeId, sourceId, runId, id, model, scriptId, script } = task;
+    // 暂停和恢复共用回执。个人画布沿用已有的任务摘要。
+    const parts: (string | number)[] = [projectId, nodeId, sourceId, runId, id, model, scriptId, script];
+    if (task.actorId !== undefined) parts.push(task.actorId);
+    return sha256(new TextEncoder().encode(JSON.stringify(parts)).buffer);
+}
 export function sameCanvasVideoRun(a: CanvasWebVideoTask, b: CanvasWebVideoTask) {
     return a.projectId === b.projectId && a.nodeId === b.nodeId && a.sourceId === b.sourceId && a.runId === b.runId &&
-        a.id === b.id && a.model === b.model && a.scriptId === b.scriptId && a.script === b.script;
+        a.id === b.id && a.model === b.model && a.scriptId === b.scriptId && a.script === b.script && a.actorId === b.actorId;
 }
 export function isWebVideoTaskOwner(projectId: string, node: { readonly id: string; readonly type: string }, binding: CanvasWebVideoTask): boolean {
     return node.type === CanvasNodeType.Video && binding.nodeId === node.id && binding.projectId === projectId;
@@ -75,6 +86,8 @@ export const nodeMetadataSchema = z.object({
     freeResize: z.boolean().optional(),
     images: z.array(nodeImageSchema).optional(),
     primaryImageId: z.string().optional(),
+    galleryPath: z.string().optional(),
+    sourceUrl: z.string().url().optional(),
     storageKey: z.string().optional(),
     mimeType: z.string().optional(),
     bytes: z.number().optional(),

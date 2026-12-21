@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { Check, Download, LoaderCircle, Pencil, Trash2, X } from "lucide-react";
+import { Check, Download, LoaderCircle, Pencil, Settings2, Trash2, Users, X } from "lucide-react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { Input } from "@infinite-canvas/plugin-sdk/ui/input";
@@ -8,6 +8,25 @@ import { useCanvasStore, type CanvasProject } from "@workbench/stores/canvas/use
 import { useCanvasUiStore } from "@workbench/stores/canvas/use-canvas-ui-store";
 import { useProjectExport } from "@workbench/hooks/use-project-export";
 import { useCanvasProjectActions } from "@workbench/hooks/use-canvas-project-actions";
+import { sharedBoardRoute, type SharedBoard } from "@workbench/lib/shared-boards";
+
+const cardClassName = "group flex min-h-44 cursor-pointer flex-col justify-between rounded-2xl p-5 transition";
+
+export function SharedCanvasProjectCard({ board, onManage }: { board: SharedBoard; onManage?: () => void }) {
+    return (
+        <article className={`${cardClassName} relative bg-muted hover:bg-accent`}>
+            <a className="flex flex-1 flex-col justify-between gap-3 rounded focus-visible:outline-2 focus-visible:outline-ring after:absolute after:inset-0" href={sharedBoardRoute(board.id)}>
+                <h2 className="truncate text-xl font-semibold">{board.title}</h2>
+                <span className="inline-flex h-8 items-center gap-1.5 text-sm text-muted-foreground">
+                    <Users className="size-4" aria-hidden />已共享
+                </span>
+            </a>
+            {onManage && <Button size="sm" variant="ghost" className="absolute right-4 bottom-5" onClick={onManage}>
+                <Settings2 />共享设置
+            </Button>}
+        </article>
+    );
+}
 
 export function CanvasProjectCard({ project }: { project: CanvasProject }) {
     const exportProjects = useProjectExport();
@@ -56,7 +75,7 @@ export function CanvasProjectCard({ project }: { project: CanvasProject }) {
     };
 
     return (
-        <article className="group flex min-h-44 cursor-pointer flex-col justify-between rounded-2xl bg-[#f1eee8] p-5 transition hover:bg-[#ebe6dc] dark:bg-white/5 dark:hover:bg-white/10" onClick={() => !editing && open()}>
+        <article className={`${cardClassName} bg-[#f1eee8] hover:bg-[#ebe6dc] dark:bg-white/5 dark:hover:bg-white/10`} onClick={() => !editing && open()}>
             <div className="flex items-start gap-3">
                 <input
                     type="checkbox"

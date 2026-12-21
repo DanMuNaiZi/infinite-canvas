@@ -22,9 +22,9 @@ export function AssetEditor({ asset, trigger, onClosed }: { asset: Asset; trigge
     useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const image = asset.kind === "image" ? asset : null;
     useEffect(() => {
-        if (image) void loadImagePreview(image.data.storageKey);
-    }, [image, image?.data.storageKey]);
-    const preview = asset.kind === "image" ? asset.coverUrl || previewUrlFor(asset.data.storageKey) : undefined;
+        if (image) void loadImagePreview(image.data.storageKey, image.data.dataUrl);
+    }, [image, image?.data.storageKey, image?.data.dataUrl]);
+    const preview = asset.kind === "image" ? asset.coverUrl || previewUrlFor(asset.data.storageKey, asset.data.dataUrl) : undefined;
 
     const save = async () => {
         const nextTitle = title.trim();

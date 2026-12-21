@@ -7,9 +7,13 @@ import { toast } from "sonner";
 
 import { createSettingsWriter } from "@workbench/utils/settings-writer";
 import { channels } from "@workbench/services/channels/runtime";
-import { defaultCallScriptId } from "@workbench/lib/model-utils";
+import { defaultCallScriptId, detectChannelModel } from "@workbench/lib/model-utils";
 import { defaultGenerationOptions, normalizeGenerationOptions, type GenerationOptions } from "@workbench/lib/generation-options";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
+import { hostedBoardScope } from "@workbench/lib/shared-boards";
+import { preferenceStorage } from "@workbench/services/storage/persist";
+import { canonicalHostedChannels } from "@workbench/services/channels/hosted";
 import { listCallScripts } from "./use-call-script-store";
 import type { ModelChannel, ModelGroup, ChannelModel } from "@infinite-canvas/shared/channels";
 import type { CallScript, ModelCapability } from "@infinite-canvas/shared/models";
@@ -182,7 +186,12 @@ export const useConfigStore = create<ConfigStore>()(persist(
     }),
     {
         name: CONFIG_STORE_KEY,
-        storage: createJSONStorage(() => localStorage),
+        storage: createJSONStorage(() => ({
+            getItem: (key) => preferenceStorage.getItem(key),
+            setItem: (key, value) => { if (!hostedBoardScope()) return preferenceStorage.setItem(key, value); },
+            removeItem: (key) => { if (!hostedBoardScope()) return preferenceStorage.removeItem(key); },
+        })),
+        skipHydration: isHostedCanvas,
         version: 3,
         partialize: (state) => ({ config: { ...state.config, channels: [], models: [], apiKey: "", baseUrl: "" } }),
         merge: (persisted, current) => ({ ...current, config: { ...defaultConfig, ...(persisted as Pick<ConfigStore, "config"> | undefined)?.config, channels: [], models: [] } }),
@@ -283,10 +292,11 @@ export const channelWrites = createSettingsWriter(async (value: ModelChannel[]) 
 });
 
 export async function loadChannelConfig() {
+    if (isHostedCanvas) await useConfigStore.persist.rehydrate();
     const saved = await channels.load();
     const initial = saved === null ? await channels.save(defaultConfig.channels) : saved;
     useConfigStore.setState((state) => ({ config: withChannels(state.config, initial.map(createModelChannel)) }));
-    void importChannelFromUrl();
+    if (!isHostedCanvas) void importChannelFromUrl();
 }
 
 /** 地址栏带 baseUrl 与 apiKey 时补齐渠道与分组，读取后立即从地址栏移除；模型由渠道设置面板自动拉取。 */
@@ -320,9 +330,34 @@ async function importChannelFromUrl() {
 }
 
 export function updateChannels(value: ModelChannel[]) {
+    if (isHostedCanvas) value = canonicalHostedChannels(value);
     value = value.map(createModelChannel);
     useConfigStore.setState((state) => ({ config: withChannels(state.config, value) }));
     return channelWrites.save(value);
+}
+
+let hostedModelRefresh = 0;
+
+export async function configureHostedModels(signal: AbortSignal) {
+    const board = hostedBoardScope();
+    const refresh = ++hostedModelRefresh;
+    const [channel] = canonicalHostedChannels(useConfigStore.getState().config.channels);
+    const names = await channels.listModels(channel, channel.groups[0], "openai", signal);
+    if (channelWrites.saving) await channelWrites.flush();
+    signal.throwIfAborted();
+    if (board && refresh !== hostedModelRefresh) return names.length;
+
+    const [current] = canonicalHostedChannels(useConfigStore.getState().config.channels);
+    const group = current.groups[0];
+    const savedByName = new Map(group.models.map((model) => [model.name, model]));
+    const allowed = new Set(names);
+    const models = Array.from(allowed, (name): ChannelModel => board
+        ? { name, capability: "image", scriptId: "openai-image" }
+        : savedByName.get(name) ?? detectChannelModel(name));
+    const keepOtherCapabilities = board ? group.models.filter((model) => model.capability !== "image" && !allowed.has(model.name)) : [];
+    const saved = await channels.save([{ ...current, groups: [{ ...group, models: [...models, ...keepOtherCapabilities] }] }]);
+    useConfigStore.setState((state) => ({ config: withChannels(state.config, saved) }));
+    return models.length;
 }
 
 function withChannels(config: AiConfig, channels: ModelChannel[]): AiConfig {
@@ -344,6 +379,7 @@ function withChannels(config: AiConfig, channels: ModelChannel[]): AiConfig {
 function pickDefaultModel(config: AiConfig, capability: ModelCapability, current: string) {
     const options = selectableModelsByCapability(config, capability);
     const normalized = normalizeModelOptionValue(current, config.channels);
-    return current ? normalized : options[0] || "";
+    if (current && (!isHostedCanvas || options.includes(normalized))) return normalized;
+    return options[0] || "";
 }
 

@@ -6,6 +6,7 @@ import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { toast } from "sonner";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { useCreateSessionStore } from "@workbench/stores/use-create-session-store";
+import { workbenchHomePath } from "@workbench/constant/navigation-tools";
 import { SessionCard } from "./components/session-card";
 
 export default function CreateHistoryPage() {
@@ -62,7 +63,7 @@ export default function CreateHistoryPage() {
                 <div className="flex flex-wrap items-center gap-2">
                     {selectedIds.length ? <Button type="button" size="sm" variant="outline" onClick={() => setDeleteIds(selectedIds)}>删除选中</Button> : null}
                     {sessions.length ? <Button type="button" size="sm" variant="outline" onClick={() => setDeleteIds(sessions.map((session) => session.id))}>删除全部</Button> : null}
-                    <Button type="button" size="sm" onClick={() => navigate("/")}><Plus className="size-4" />新建对话</Button>
+                    <Button type="button" size="sm" onClick={() => navigate(workbenchHomePath)}><Plus className="size-4" />新建对话</Button>
                 </div>
             </header>
             {hydrated && sessions.length ? <div className="mt-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">

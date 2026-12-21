@@ -1,6 +1,5 @@
-import { isWebVideoTaskOwner, sameCanvasVideoRun, type CanvasDocument, type CanvasWebVideoTask } from "@infinite-canvas/shared/canvas/schema/canvas";
+import { canvasVideoIdentity, isWebVideoTaskOwner, sameCanvasVideoRun, type CanvasDocument, type CanvasWebVideoTask } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { ModelExecutionError } from "@infinite-canvas/shared/model-http";
-import { sha256 } from "@infinite-canvas/shared/utils/sha256";
 import type { CanvasSession } from "@workbench/lib/canvas/canvas-session";
 import { models } from "@workbench/services/api/models/runtime";
 import { resolveGeneratedVideo, videoChannelFingerprint, waitForVideoGenerationTask } from "@workbench/services/api/video";
@@ -83,12 +82,12 @@ export async function readWebVideoTaskResult(session: CanvasSession, binding: Ca
     const unsubscribe = session.subscribe(check);
     let accepted = false;
     try {
-        const { projectId, nodeId, sourceId, runId, id, model, scriptId, script } = binding;
+        const { nodeId, runId, model, scriptId } = binding;
         const pending = unsaved.get(session)?.get(nodeId);
         let original: string | null | undefined;
         try {
             await confirmSaved(session, binding, observing);
-            const identity = await sha256(new TextEncoder().encode(JSON.stringify([projectId, nodeId, sourceId, runId, id, model, scriptId, script])).buffer);
+            const identity = await canvasVideoIdentity(binding);
             observing.throwIfAborted();
             original = await storage.canvasVideoConnection?.(binding, identity, pending && sameCanvasVideoRun(pending.task, binding) ? pending.fingerprint : undefined);
             if (original && pending && unsaved.get(session)?.get(nodeId) === pending && sameCanvasVideoRun(pending.task, binding)) unsaved.get(session)!.delete(nodeId);
@@ -111,6 +110,7 @@ export async function readWebVideoTaskResult(session: CanvasSession, binding: Ca
         observing.throwIfAborted();
         const source = await resolveGeneratedVideo(result, observing);
         await session.commitMediaResult(source, observing, apply, { onAccepted: () => { accepted = true; options?.onAccepted?.(); } });
+        await session.flush();
     } catch (error) {
         if (!accepted) observing.throwIfAborted();
         throw error;

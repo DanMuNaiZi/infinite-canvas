@@ -1,20 +1,26 @@
-import express, { type Express, type Response } from "express";
+import express, { type Express, type Request, type Response } from "express";
 import type { FileHandle } from "node:fs/promises";
 import { z } from "zod";
 import type { WebSocket } from "ws";
 import { pluginSyncSnapshotSchema } from "@infinite-canvas/shared/sync-data";
 import type { ArchiveThread } from "@infinite-canvas/shared/chat";
 import { spawn } from "node:child_process";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { buffer } from "node:stream/consumers";
 import { archiveResourceSchema, decodeArchiveInstall } from "@infinite-canvas/shared/work-archive";
 import { chatSyncRecordSchema, projectDeletionSchema, StorageError, storageWriteSchema, workSyncRecordSchema } from "@infinite-canvas/shared/storage-data";
 import { publicStorageCollections, type FsStorage } from "../storage/fs-storage.js";
+import { videoChannelFingerprintSchema } from "@infinite-canvas/shared/model-http";
 
+export const videoConnectionSchema = z.object({
+    nodeId: z.string().min(1), identity: videoChannelFingerprintSchema, fingerprint: videoChannelFingerprintSchema.optional(),
+}).strict();
 const syncWriteSchema = z.object({ expected: z.string().regex(/^[a-f0-9]{64}$/).nullable(), next: pluginSyncSnapshotSchema, clientId: z.string() }).strict();
 const workSyncWriteSchema = syncWriteSchema.extend({ next: workSyncRecordSchema });
 const chatSyncWriteSchema = syncWriteSchema.extend({ next: chatSyncRecordSchema });
 const chatDeletionSchema = z.object({ next: chatSyncRecordSchema, clientId: z.string() }).strict();
+export const hostedAssetBytes = 128 * 1024 * 1024;
 
 async function sendAsset(res: Response, asset: { handle: FileHandle; mime: string }) {
     try {
@@ -34,17 +40,25 @@ function assetCollection(collection: string) {
     return collection;
 }
 
-export function mountStorage(app: Express, storage: FsStorage) {
-    app.post("/api/archive/install", async (req, res) => {
+export function mountStorage(app: Express, storage: FsStorage, options?: { hosted: boolean; authorizeAssetWrite?: (req: Request) => Promise<void> }) {
+    const archiveBody = options?.hosted ? [express.raw({ type: () => true, limit: hostedAssetBytes, inflate: false })] : [];
+    app.post("/api/archive/install", ...archiveBody, async (req, res) => {
         const clientId = req.headers["x-canvas-client-id"];
         if (typeof clientId !== "string") throw new StorageError("STORAGE_INVALID");
-        const bytes = await buffer(req);
-        const install = decodeArchiveInstall(bytes);
+        const bytes = options?.hosted ? req.body : await buffer(req);
+        if (!Buffer.isBuffer(bytes)) throw new StorageError("STORAGE_INVALID");
+        const install = decodeArchiveInstall(bytes, options?.hosted ? hostedAssetBytes : undefined);
         await storage.installArchive(install, clientId);
         res.json({ ok: true });
     });
     app.get("/api/storage-inspection", async (req, res) => {
-        res.json(await storage.inspectUsage());
+        const usage = await storage.inspectUsage();
+        if (options?.hosted) {
+            usage.usedBytes = null;
+            usage.totalBytes = null;
+            usage.availableBytes = null;
+        }
+        res.json(usage);
     });
     app.get("/api/storage-inspection/references", async (req, res) => {
         const parsed = archiveResourceSchema.safeParse(req.query);
@@ -68,11 +82,13 @@ export function mountStorage(app: Express, storage: FsStorage) {
     app.post("/api/storage-inspection/cleanup", async (_req, res) => {
         res.json(await storage.cleanup());
     });
-    app.post("/api/storage-inspection/open-folder", (_req, res) => {
-        const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open";
-        spawn(command, [storage.directory], { detached: true, stdio: "ignore" }).unref();
-        res.status(204).end();
-    });
+    if (!options?.hosted) {
+        app.post("/api/storage-inspection/open-folder", (_req, res) => {
+            const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open";
+            spawn(command, [storage.directory], { detached: true, stdio: "ignore" }).unref();
+            res.status(204).end();
+        });
+    }
     app.get("/api/storage-inspection/:collection", async (req, res) => {
         res.json(await storage.inspectEntries(req.params.collection));
     });
@@ -86,6 +102,13 @@ export function mountStorage(app: Express, storage: FsStorage) {
     app.get("/api/storage/:collection/:key", async (req, res) => {
         res.json(await storage.read(req.params.collection, req.params.key));
     });
+    if (options?.hosted) {
+        app.post("/api/storage/projects/:key/video-connection", express.json(), async (req, res) => {
+            const input = videoConnectionSchema.safeParse(req.body);
+            if (!input.success) throw new StorageError("STORAGE_INVALID");
+            res.json(await storage.canvasVideoConnection(req.params.key, input.data));
+        });
+    }
     app.patch("/api/storage/library/state", express.json({ limit: "30mb" }), async (req, res) => {
         const clientId = req.get("x-canvas-client-id");
         if (typeof clientId !== "string") throw new StorageError("STORAGE_INVALID");
@@ -145,7 +168,16 @@ export function mountStorage(app: Express, storage: FsStorage) {
         const clientId = req.headers["x-canvas-client-id"];
         if (typeof clientId !== "string") throw new StorageError("STORAGE_INVALID");
         const mime = req.headers["content-type"] ?? "application/octet-stream";
-        await storage.saveAsset(assetCollection(req.params.collection), req.params.key, req, mime, clientId);
+        const source = options?.hosted ? Readable.from((async function* () {
+            let bytes = 0;
+            for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+                bytes += chunk.length;
+                if (bytes > hostedAssetBytes) throw Object.assign(new Error("Asset exceeds the upload limit."), { status: 413 });
+                yield chunk;
+            }
+        })()) : req;
+        await storage.saveAsset(assetCollection(req.params.collection), req.params.key, source, mime, clientId,
+            options?.authorizeAssetWrite ? () => options.authorizeAssetWrite!(req) : undefined);
         res.json({ key: req.params.key, value: { mime } });
     });
     app.delete("/api/assets/:collection/:key", async (req, res) => {

@@ -15,12 +15,13 @@ declare global {
 
 const runtime: RuntimeConfig = (typeof window !== "undefined" && window.__RUNTIME_CONFIG__) || {};
 
-function read(key: keyof RuntimeConfig, buildTime: string | undefined, fallback = ""): string {
+function read(key: "ANALYTICS_GA4_ID" | "ANALYTICS_BAIDU_ID", buildTime: string | undefined, fallback = ""): string {
     const value = runtime[key];
     if (typeof value === "string" && value.trim()) return value.trim();
     if (typeof buildTime === "string" && buildTime.trim()) return buildTime.trim();
     return fallback;
 }
 
+export const CANVAS_DASHBOARD_ORIGINS = runtime.CANVAS_DASHBOARD_ORIGINS;
 export const ANALYTICS_GA4_ID = read("ANALYTICS_GA4_ID", import.meta.env.VITE_ANALYTICS_GA4_ID);
 export const ANALYTICS_BAIDU_ID = read("ANALYTICS_BAIDU_ID", import.meta.env.VITE_ANALYTICS_BAIDU_ID);

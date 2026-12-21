@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 import type { PluginPanel } from "@infinite-canvas/plugin-sdk";
 import type { RegisteredContribution, ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 import { PluginScope } from "@infinite-canvas/plugin-sdk/scope";
@@ -55,5 +56,10 @@ export const usePluginStore = create<{
     },
 }), {
     name: "infinite-canvas:plugin-selection",
+    storage: createJSONStorage(() => isHostedCanvas ? {
+        getItem: () => null,
+        setItem: () => {},
+        removeItem: () => {},
+    } : localStorage),
     partialize: ({ layoutSelection }) => ({ layoutSelection }),
 }));

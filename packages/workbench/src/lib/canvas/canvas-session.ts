@@ -12,7 +12,7 @@ import type { CanvasProject, CanvasSaveReceipt, CanvasStore } from "@workbench/s
 export type CanvasSessionSnapshot = CanvasGraph & { projectId: string; revision: number; selection: { nodeIds: string[]; connectionId: string | null }; viewport: CanvasViewport; canUndo: boolean; canRedo: boolean };
 type History = { past: CanvasGraph[]; future: CanvasGraph[] };
 type TransactionOptions = CanvasTransactionOptions & { source: CanvasChangeSource };
-type SessionOptions = { project: Pick<CanvasProject, "id" | "nodes" | "connections" | "viewport">; store: Pick<CanvasStore, "openProject" | "updateProject" | "flush" | "subscribeSaves">; signal?: AbortSignal };
+type SessionOptions = { canEdit?: () => boolean; project: Pick<CanvasProject, "id" | "nodes" | "connections" | "viewport">; store: Pick<CanvasStore, "openProject" | "updateProject" | "flush" | "subscribeSaves">; signal?: AbortSignal };
 const selectionSchema = z.object({ nodeIds: z.array(z.string()), connectionId: z.string().nullable() }).strict();
 const viewportSchema = z.object({ x: z.number().finite(), y: z.number().finite(), k: z.number().finite().positive() }).strict();
 
@@ -56,7 +56,12 @@ export class CanvasSession implements PublicCanvasSession {
 
     getSnapshot = () => { this.assertActive(); return this.snapshot; };
 
+    private assertEditable() {
+        if (this.options.canEdit && !this.options.canEdit()) throw new PluginError("PLUGIN_OPERATION_FAILED");
+    }
+
     async commitMediaResult(source: { input: Blob | string } | { external: UploadedFile }, signal: AbortSignal, apply: (file: UploadedFile) => boolean, options?: { onAccepted?: () => void }) {
+        this.assertEditable();
         const file = "external" in source ? source.external : await uploadMediaFile(source.input, "file", signal);
         signal.throwIfAborted();
         const revision = this.snapshot.revision;
@@ -118,6 +123,7 @@ export class CanvasSession implements PublicCanvasSession {
         this.assertActive();
         const before = this.snapshot;
         const changed = graph.nodes !== this.document.nodes || graph.connections !== this.document.connections;
+        if (changed) this.assertEditable();
         const visualGraph = !changed && this.preview ? this.preview.graph : graph;
         const selection = this.selected(visualGraph, options.selection);
         const candidateViewport = options.viewport ? viewportSchema.parse(options.viewport) : before.viewport;
@@ -180,6 +186,7 @@ export class CanvasSession implements PublicCanvasSession {
     /** 仅宿主手势可持有；被其他事务替换后不能提交旧草稿。 */
     beginPreview() {
         this.assertActive();
+        this.assertEditable();
         if (this.preview) throw new PluginError("PLUGIN_OPERATION_FAILED");
         const preview = { graph: this.document };
         this.preview = preview;
@@ -206,6 +213,7 @@ export class CanvasSession implements PublicCanvasSession {
 
     private restore(direction: "past" | "future", source: CanvasChangeSource) {
         this.assertActive();
+        this.assertEditable();
         const historyGraph = this.history[direction].at(-1);
         if (!historyGraph) return this.snapshot;
         const target = readonlySnapshot(historyGraph) as CanvasGraph;

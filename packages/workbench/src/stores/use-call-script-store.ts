@@ -3,6 +3,7 @@ import { nanoid } from "nanoid";
 import { storage } from "@workbench/services/storage/runtime";
 import { builtinCallScripts } from "@infinite-canvas/model-runtime/call-scripts/builtin";
 import type { CallScript } from "@infinite-canvas/shared/models";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 
 type ScriptDirectory = {
     scripts: CallScript[];
@@ -21,6 +22,7 @@ type CallScriptStore = ScriptDirectory & {
 const directoryKey = "infinite-canvas:call_scripts";
 
 export function updateCallScripts(change: (current: ScriptDirectory) => ScriptDirectory): Promise<void> {
+    if (isHostedCanvas) return Promise.reject(new Error("CANVAS_CUSTOM_SCRIPT_DISABLED"));
     const saved = callScriptsSaved.catch(() => callScriptsReady).then(async () => {
         const current = useCallScriptStore.getState();
         const next = { pluginScripts: current.pluginScripts, ...change(current) };
@@ -54,7 +56,7 @@ export const useCallScriptStore = create<CallScriptStore>(() => ({
     }),
 }));
 
-export const callScriptsReady = storage.state.getItem<string>(directoryKey).then((value) => {
+export const callScriptsReady = (isHostedCanvas ? Promise.resolve(null) : storage.state.getItem<string>(directoryKey)).then((value) => {
     if (!value) return;
     const record = JSON.parse(value) as { state: ScriptDirectory; version: number };
     if (record.version === 1) useCallScriptStore.setState(record.state);

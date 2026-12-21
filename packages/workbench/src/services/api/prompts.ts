@@ -1,5 +1,6 @@
 import { appDatabase } from "@workbench/utils/indexed-db";
 import localforage from "localforage";
+import { isHostedCanvas } from "@workbench/lib/hosted-session";
 
 import { runPromptSource, type RawPrompt } from "./prompt-source-runtime";
 import { usePromptSourceStore } from "@workbench/stores/use-prompt-source-store";
@@ -48,7 +49,11 @@ type SourceCache = PromptSourceStatus & {
 
 const cacheTtlMs = 1000 * 60 * 60;
 const refreshFailure = "提示词来源更新失败，请检查来源地址后重试。";
-const promptCacheStore = localforage.createInstance({ name: appDatabase, storeName: "prompt_cache" });
+const promptCache = new Map<string, unknown>();
+const promptCacheStore = isHostedCanvas ? {
+    async getItem<T>(key: string) { return (promptCache.get(key) ?? null) as T | null; },
+    async setItem<T>(key: string, value: T) { promptCache.set(key, value); },
+} : localforage.createInstance({ name: appDatabase, storeName: "prompt_cache" });
 const loadingSources = new Map<PromptSource, Promise<PromptSourceRefreshResult | null>>();
 let refreshQueue = Promise.resolve();
 
