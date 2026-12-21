@@ -5,6 +5,7 @@ import { fetchHosted, isHostedCanvas } from "@workbench/lib/hosted-session";
 import { PluginError } from "@infinite-canvas/shared/plugins";
 import { nanoid } from "nanoid";
 import { createImageThumbnail } from "@workbench/lib/image-thumbnail";
+import { useConfigStore } from "@workbench/stores/use-config-store";
 
 export type UploadedImage = {
     url: string;
@@ -81,7 +82,7 @@ export async function resolveImageInput(input: string | Blob, options?: ImageRea
     }
 }
 
-/** 已保存的图片直接复用原键，其余内容写入新键并同时保存缩略图。 */
+/** 已保存的图片直接复用原键，其余内容写入新键；仅在开启缩略图设置时生成缩略图。 */
 export async function uploadImage(input: string | Blob, options?: ImageReadOptions): Promise<UploadedImage> {
     const result = await resolveImageInput(input, options);
     throwIfAborted(options?.signal);
@@ -89,15 +90,26 @@ export async function uploadImage(input: string | Blob, options?: ImageReadOptio
     const blob = "blob" in result ? result.blob : await readImageBlob(result.storageKey, undefined, options);
     const size = await imageBlobDimensions(blob, options?.signal);
     const storageKey = "storageKey" in result ? result.storageKey : await saveImageBlob(blob);
+    if ("storageKey" in result) await saveImageThumbnailIfEnabled(storageKey, blob);
     return { url: URL.createObjectURL(blob), storageKey, width: size.width, height: size.height, bytes: blob.size, mimeType: blob.type.startsWith("image/") ? blob.type : "" };
 }
 
-/** 图片原件写入新键后不再覆盖；缩略图按同键保存。 */
+/** 图片原件写入新键后不再覆盖；仅在开启缩略图设置时按同键写入缩略图。 */
 export async function saveImageBlob(blob: Blob) {
     const storageKey = `image:${nanoid()}`;
     await storage.images.setItem(storageKey, blob);
-    await createImageThumbnail(blob).then((thumbnail) => thumbnail && storage.previews.setItem(storageKey, thumbnail)).catch((error) => console.error("[images] thumbnail", error));
+    if (useConfigStore.getState().config.generateImageThumbnails) await writeImageThumbnail(storageKey, blob);
     return storageKey;
+}
+
+export async function saveImageThumbnailIfEnabled(storageKey: string, blob: Blob) {
+    if (!useConfigStore.getState().config.generateImageThumbnails) return;
+    if (await storage.previews.getItem<Blob>(storageKey)) return;
+    await writeImageThumbnail(storageKey, blob);
+}
+
+async function writeImageThumbnail(storageKey: string, blob: Blob) {
+    await createImageThumbnail(blob).then((thumbnail) => thumbnail && storage.previews.setItem(storageKey, thumbnail)).catch((error) => console.error("[images] thumbnail", error));
 }
 
 export async function imageBlobDimensions(blob: Blob, signal?: AbortSignal) {
@@ -159,9 +171,13 @@ function loadImageMeta(url: string, options?: ImageReadOptions, timeoutMs = IMAG
             window.clearTimeout(timer);
             image.onload = null;
             image.onerror = null;
+            image.removeAttribute("src");
             reject(abortReason(options!.signal!));
         };
-        const timer = window.setTimeout(() => finish(null), timeoutMs);
+        const timer = window.setTimeout(() => {
+            image.removeAttribute("src");
+            finish(null);
+        }, timeoutMs);
         options?.signal?.addEventListener("abort", abort, { once: true });
         image.onload = () => finish(image.naturalWidth && image.naturalHeight ? { width: image.naturalWidth, height: image.naturalHeight } : null);
         image.onerror = () => finish(null);
@@ -225,7 +241,7 @@ export function readImagePreview(storageKey: string) {
     return storage.previews.getItem<Blob>(storageKey);
 }
 
-/** 读取缩略图；缺失时用原图补建一次，别处导入的图片也能显示。 */
+/** 优先读取已生成的缩略图；缺失时直接展示原图，不再补建缩略图。 */
 export async function loadImagePreview(storageKey?: string, url?: string) {
     if (!storageKey && !url) return undefined;
     const cache = storageKey ? previewUrls : remotePreviewUrls;
@@ -241,13 +257,10 @@ export async function loadImagePreview(storageKey?: string, url?: string) {
 }
 
 async function readOrCreatePreview(storageKey?: string, url?: string) {
-    let preview = storageKey ? await storage.previews.getItem<Blob>(storageKey) : await fetchImageBlob(url!);
-    if (!preview) {
-        const original = storageKey ? await getImageBlob(storageKey) : await fetchImageBlob(url!);
-        preview = original && await createImageThumbnail(original).catch(() => undefined) || null;
-        if (!preview) return undefined;
-        if (storageKey) await storage.previews.setItem(storageKey, preview);
-    }
+    const preview = storageKey
+        ? await storage.previews.getItem<Blob>(storageKey) ?? await getImageBlob(storageKey)
+        : await fetchImageBlob(url!);
+    if (!preview) return undefined;
     const key = storageKey || url!;
     const urls = storageKey ? previewUrls : remotePreviewUrls;
     const previewUrl = urls.get(key) ?? URL.createObjectURL(preview);

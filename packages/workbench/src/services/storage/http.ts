@@ -12,6 +12,7 @@ import { assetLibraryKey } from "@infinite-canvas/shared/sync-records";
 import { openLocalSocket } from "@workbench/lib/local-socket";
 import { fetchHosted, getHostedBoardPermissions, isHostedCanvas, subscribeHostedPermissions } from "@workbench/lib/hosted-session";
 import { boardEndpoint, boardJson, getBoardStatus, initializeBoardImageBaseline, setBoardStatus, type BoardStatus } from "@workbench/lib/shared-boards";
+import { notifyModelTaskChanged } from "@workbench/services/api/models/task-events";
 
 const boardCollections = new Set(["projects", "library", "chats", "images", "previews", "media", "imageRecords", "videoRecords", "audioRecords", "agentRecords"]);
 type BoardDocumentResponse = Pick<BoardStatus, "role" | "canConfigureBilling" | "canManageSharing" | "promptDraw"> & {
@@ -32,7 +33,17 @@ export function createHttpStorage(connect = openLocalSocket, boardId?: string): 
         if (boardVersion === before) boardVersion = after;
     });
     const connectEvents = () => connect(board ? board + "/storage/events" : "/api/storage/events", (type, data) => {
-        if (type === "ready") return listeners.forEach((callbacks) => callbacks.forEach((listener) => listener(null)));
+        if (type === "ready") {
+            listeners.forEach((callbacks) => callbacks.forEach((listener) => listener(null)));
+            if (!board) notifyModelTaskChanged(null);
+            return;
+        }
+        if (type === "model-task-changed") {
+            const taskId = typeof (data as { taskId?: unknown } | undefined)?.taskId === "string" ? (data as { taskId: string }).taskId : null;
+            if (!board) notifyModelTaskChanged(taskId);
+            return;
+        }
+        if (type !== "change") return;
         const change = data as StorageChange;
         if (change.clientId === clientId) return;
         listeners.get(change.collection)?.forEach((listener) => listener(change.key));
