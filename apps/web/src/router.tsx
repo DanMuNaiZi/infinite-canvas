@@ -26,6 +26,7 @@ export const router = createBrowserRouter([
             { path: "/create", lazy: async () => ({ Component: (await import("@infinite-canvas/workbench/pages/create")).default }) },
             { path: "/assets", element: <AssetsPage /> },
             { path: "/prompts", element: <PromptsPage /> },
+            { path: "/admin/prompt-draw", lazy: async () => ({ Component: (await import("@infinite-canvas/workbench/pages/admin/prompt-draw")).default }) },
             { path: "/canvas", element: <CanvasPage /> },
             { path: "/canvas/:id", lazy: async () => ({ Component: (await import("@infinite-canvas/workbench/pages/canvas/project")).default }) },
             { path: "*", element: <NotFound /> },

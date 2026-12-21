@@ -12,6 +12,7 @@ type HostedBoardPermissions = {
     role: "owner" | "manager" | "editor" | "viewer";
     canEdit: boolean;
     canManage: boolean;
+    siteAdmin?: boolean;
     canConfigureBilling: boolean;
     promptDraw: { enabled: boolean; revision: string; maxRisk: number };
     expiresAt: number;

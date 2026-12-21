@@ -4,7 +4,7 @@ import { RefreshCw, Upload } from "lucide-react";
 import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@infinite-canvas/plugin-sdk/ui/select";
 import { Switch } from "@infinite-canvas/plugin-sdk/ui/switch";
-import type { PromptDrawCatalog, PromptDrawConfig } from "@infinite-canvas/shared/prompt-draw-admin";
+import type { PromptDrawAuditEntry, PromptDrawCatalog, PromptDrawConfig } from "@infinite-canvas/shared/prompt-draw-admin";
 import { promptDrawData } from "@workbench/lib/prompt-draw";
 import { boardJson, hostedBoardScope, setBoardStatus } from "@workbench/lib/shared-boards";
 
@@ -15,6 +15,10 @@ export function PromptDrawManagement({ id, isActive }: { id: string; isActive: b
     const catalog = useQuery({
         queryKey: key, enabled: isActive, retry: false,
         queryFn: ({ signal }) => promptDrawData<PromptDrawCatalog>(id, "/catalog", { signal }),
+    });
+    const audit = useQuery({
+        queryKey: ["prompt-draw-audit", id], enabled: isActive, retry: false,
+        queryFn: ({ signal }) => promptDrawData<PromptDrawAuditEntry[]>(id, "/audit", { signal }),
     });
     const [draft, setDraft] = useState<PromptDrawConfig>();
     const [busy, setBusy] = useState(false);
@@ -32,6 +36,7 @@ export function PromptDrawManagement({ id, isActive }: { id: string; isActive: b
             setDraft(undefined);
             if (hostedBoardScope() === id) setBoardStatus({ promptDraw: next.config });
             await client.invalidateQueries({ queryKey: ["prompt-draw-pack", id] });
+            await client.invalidateQueries({ queryKey: ["prompt-draw-audit", id] });
             setMessage(method === "POST" ? "词库已校验并导入，可在版本列表中选择启用。" : "抽卡设置已保存。");
         } catch (cause) {
             setError(cause instanceof Error ? cause.message : "保存失败，请重试。");
@@ -115,6 +120,23 @@ export function PromptDrawManagement({ id, isActive }: { id: string; isActive: b
             </ul>
         </div>
         <p className="text-xs text-muted-foreground">版本切换和风险上限仅作用于此画板。保存前会检查配置版本，历史配置保留备份。</p>
+        <section className="border-t border-border pt-4">
+            <div className="mb-2 flex items-center justify-between gap-2">
+                <h3 className="font-medium">操作记录</h3>
+                <Button variant="ghost" size="sm" disabled={audit.isFetching} onClick={() => void audit.refetch()}>
+                    <RefreshCw className={audit.isFetching ? "animate-spin" : ""} />刷新
+                </Button>
+            </div>
+            {audit.isError ? <p role="alert" className="text-sm text-muted-foreground">暂时无法读取操作记录。</p> :
+                !audit.data?.length ? <p className="text-sm text-muted-foreground">暂无抽卡配置操作记录。</p> :
+                    <ul className="max-h-40 divide-y divide-border overflow-auto text-xs">
+                        {audit.data.map(entry => <li key={entry.id} className="flex flex-wrap gap-x-3 gap-y-1 py-2">
+                            <span>{entry.action === "import" ? "导入词库" : entry.action === "activate" ? "切换版本" : entry.action === "rollback" ? "回滚版本" : "修改配置"}</span>
+                            <span className="text-muted-foreground">操作者 {entry.actorId}</span>
+                            <time className="text-muted-foreground" dateTime={entry.createdAt}>{new Date(entry.createdAt).toLocaleString("zh-CN")}</time>
+                        </li>)}
+                    </ul>}
+        </section>
         {error && <p role="alert" className="text-destructive">{error}</p>}
         {message && <p role="status">{message}</p>}
         <div className="flex justify-end">

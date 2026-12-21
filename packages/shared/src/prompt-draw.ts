@@ -19,6 +19,10 @@ const slotSchema = z.object({
     pick: pickSchema.optional(),
     subgroups: z.array(subgroupSchema).optional(),
 });
+const weightedTextSchema = z.union([
+    text,
+    z.object({ t: text, w: z.number().finite().nonnegative().optional() }).strict(),
+]);
 const cardSchema = z.object({
     id: identifier,
     zh: text,
@@ -27,12 +31,19 @@ const cardSchema = z.object({
     risk: z.number().int().min(0).max(5),
     minAge: z.number().int().min(18).max(120).optional(),
     probe: z.array(text).optional(),
+    alts: z.array(weightedTextSchema).optional(),
+    tpl: text.optional(),
+    vars: z.record(identifier, z.array(weightedTextSchema)).optional(),
+    noRandom: z.boolean().optional(),
+    facets: z.record(z.string(), z.unknown()).optional(),
 });
 const packSchema = z.object({
     schema: z.literal("pw.pack.v1"),
     id: identifier,
     name: text,
     version: text,
+    shield: text.optional(),
+    tiers: z.record(z.string(), z.record(z.string(), z.array(text))).optional(),
     taxonomy: z.object({
         schema: z.literal("pw.taxonomy.v1"),
         groups: z.array(z.object({ id: identifier, name: text, slots: z.array(slotSchema).nonempty() })).nonempty(),
@@ -51,6 +62,7 @@ export type PromptCard = z.infer<typeof cardSchema>;
 export type PromptPack = Omit<z.infer<typeof packSchema>, "hotlist"> & { hotlist: PromptCard[] };
 export type PromptSlot = z.infer<typeof slotSchema>;
 export type PromptSelection = Record<string, string[]>;
+export type PromptSlotState = "none" | "random" | string[] | { from: string[] };
 export type PromptDrawOptions = {
     view: PromptDrawView;
     seed: string;
@@ -58,6 +70,7 @@ export type PromptDrawOptions = {
     medium?: string;
     maxRisk?: number;
     selected?: PromptSelection;
+    slotStates?: Record<string, PromptSlotState>;
     locked?: string[];
     rerollSlot?: string;
 };
@@ -67,7 +80,48 @@ export type PromptDrawResult = {
     prompt: string;
     promptZh: string;
     skipped: string[];
+    slotStates?: Record<string, PromptSlotState>;
+    seedHistory?: string[];
 };
+
+/** 槽位抽取顺序。高优先级槽位先确定，后续槽位只能在兼容候选中选择。 */
+export const DRAW_PRIORITY = [
+    "era", "identity-age", "identity-region", "identity-species", "identity-role", "cast-relation", "classic-preset", "narrative-state",
+    "style-medium", "style-sub", "cam-shot", "cam-angle",
+    "scene-place", "env-time", "env-weather", "light", "scene-surface",
+    "face-shape", "hair-style", "body-archetype", "body-proportion", "body-bust-size", "body-chest",
+    "body-waist", "body-hips", "body-legs", "body-shoulder", "body-back-arm", "body-texture", "body-bearing",
+    "pose-main", "pose-angle", "attire-main", "attire-fabric", "attire-cut", "attire-bottom", "attire-state",
+    "attire-legwear", "attire-shoes", "attire-pattern", "acc-wear", "theme-gear", "attire-detail",
+    "expr-gaze", "expr-eye-mood", "expr-mouth", "expr-micro", "mood", "prop-hand", "pose-interact",
+    "pose-hand", "pose-leg", "pose-motion", "face-brow", "face-eyes", "face-iris", "face-nose", "face-lips",
+    "face-ear", "face-skin", "face-makeup", "hair-bangs", "hair-color", "scene-fg", "scene-bg-density",
+    "cam-lens", "style-tone", "style-texture", "meta-ratio", "meta-layout", "shield",
+] as const;
+
+/** 可供导入词库覆盖的规则开关。 */
+export const GACHA_RULES = {
+    identityOutfitLock: true,
+    narrativeOutfitLock: true,
+    roleSceneLock: true,
+    underLayerWithLock: true,
+    maleFilter: true,
+    multiFilter: true,
+} as const;
+
+export const MALE_EXCLUDE_IDS = new Set([
+    "age-07", "age-08", "age-09", "age-10", "arch-15", "arch-16", "arch-17", "arch-18",
+    "bchest-07", "bwaist-06", "hw-ex-08", "hw-ex-09", "hw-pl-01", "hw-pl-10",
+]);
+
+export const MULTI_EXCLUDE_IDS = new Set([
+    "cast-02", "cast-03", "cast-04", "cast-05", "cast-06", "cast-07", "cast-08",
+    "xe-07", "nr-exn-02", "sy-his-05", "sy-exn-01", "sy-exn-04", "preset-yuri",
+    "hw-tb-10", "hw-sc-15", "hw-pl-02", "hw-pl-09",
+]);
+
+/** 可由词库扩展的互斥 facet 表。卡片自身的 facets 字段优先，静态表用于兼容旧词库。 */
+export const CARD_FACETS: Readonly<Record<string, Readonly<Record<string, string | readonly string[]>>>> = {};
 
 export function promptSlots(pack: PromptPack): PromptSlot[] {
     return pack.taxonomy.groups.flatMap(group => group.slots);
@@ -85,7 +139,7 @@ export function promptDrawFilters(pack: PromptPack) {
     };
 }
 
-/** 上传时拒绝重复 ID 和悬空引用，避免同一张卡在不同节点中产生不同含义。 */
+/** 上传时拒绝重复 ID、无效槽位引用和重复视图引用。 */
 export function parsePromptPack(input: unknown): PromptPack {
     const parsed = packSchema.safeParse(input);
     if (!parsed.success) throw new Error("词库格式不正确，请检查 pw.pack.v1、taxonomy 和卡片字段");
@@ -112,18 +166,15 @@ export function parsePromptPack(input: unknown): PromptPack {
         if (card.tags.some(tag => /^(?:fam|med|crop|kind):/.test(tag) && !identifier.safeParse(tag.slice(tag.indexOf(":") + 1)).success)) {
             throw new Error(`卡片 ${card.id} 的筛选标签不正确`);
         }
-        if (card.minAge !== undefined && card.minAge < 18) {
-            throw new Error(`卡片 ${card.id} 的最小年龄不能低于 18 岁`);
-        }
         const references = card.tags.filter(tag => tag.startsWith("x:"));
         const slot = references.length === 1 ? slotMap.get(references[0].slice(2)) : undefined;
+        if (slot?.id === "identity-age" && !adultCard(card)) {
+            throw new Error(`年龄槽卡片 ${card.id} 必须为 18 岁或以上`);
+        }
         const subgroups = card.tags.filter(tag => tag.startsWith("sg:"));
         if (!slot || subgroups.some(tag => !slot.subgroups?.some(group => tag === `sg:${group.id}`))
             || (slot.mode === "sub" && subgroups.length !== 1)) {
             throw new Error(`卡片 ${card.id} 的槽位或子组引用不正确`);
-        }
-        if (/(?:^|[-_.\s])age(?:$|[-_.\s])|年龄/i.test(slot.id + " " + slot.name) && card.minAge === undefined) {
-            throw new Error(`年龄槽卡片 ${card.id} 必须设置不低于 18 岁的 minAge`);
         }
     }
     return pack;
@@ -131,7 +182,6 @@ export function parsePromptPack(input: unknown): PromptPack {
 
 function adultCard(card: PromptCard): boolean {
     if (card.minAge !== undefined && card.minAge < 18) return false;
-    // 绘本水粉是绘画媒介。该词库的英文风格名称含有 children。
     const description = card.tags.includes("x:style-sub") && card.en === "children storybook gouache"
         ? card.zh : `${card.zh} ${card.en}`;
     if (/\b(?:child|children|infant|toddler|underage|preteen|teenager|teenage|schoolgirl|schoolboy|loli|shota)\b|未成年|幼女|幼童|儿童|小学生|初中生|高中生|萝莉|正太/i.test(description)) return false;
@@ -142,7 +192,7 @@ function adultCard(card: PromptCard): boolean {
     const smallNumbers = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
     const tens = "twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety";
     const wordNumber = `(?:(?:${tens})(?:[- ](?:${smallNumbers.slice(1, 10).join("|")}))?|${smallNumbers.join("|")})`;
-    const wordAges = [...description.matchAll(new RegExp(`\\b(${wordNumber})[- ]+years?[- ]+(?:old|of age)\\b|\\bage[d]?\\s*[:=-]?\\s*(${wordNumber})\\b`, "gi"))];
+    const wordAges = [...description.matchAll(new RegExp(`\\b(${wordNumber})[- ]+years?[- ]+(?:old|of age)\\b|\\bage(?:d)?\\s*[:=-]?\\s*(${wordNumber})\\b`, "gi"))];
     if (wordAges.some(match => {
         const number = smallNumbers.indexOf((match[1] ?? match[2]).toLowerCase());
         return number >= 0 && number < 18;
@@ -154,8 +204,7 @@ function adultCard(card: PromptCard): boolean {
     return /\badult\b|\bmature\b|\belder\b|\bolder (?:man|woman)\b|成年|成熟|熟龄|长者|叔系/i.test(description);
 }
 
-/** 风险过滤在服务端读取词库时执行，浏览器无法通过提高滑块恢复被过滤的卡片。 */
-export function filterPromptPack(pack: PromptPack, maxRisk = 2): PromptPack {
+export function filterPromptPack(pack: PromptPack, maxRisk = 4): PromptPack {
     if (!Number.isInteger(maxRisk) || maxRisk < 0 || maxRisk > 5) throw new Error("风险上限应为 0 至 5 的整数");
     return { ...pack, hotlist: pack.hotlist.filter(card => card.risk <= maxRisk && adultCard(card)) };
 }
@@ -164,14 +213,13 @@ function selectedTag(pack: PromptPack, selected: PromptSelection, slot: string, 
     return pack.hotlist.find(card => selected[slot]?.includes(card.id))?.tags.find(tag => tag.startsWith(prefix))?.slice(prefix.length);
 }
 
-/** 候选列表与抽取使用同一套风格族、媒介、风险和成年规则。 */
 export function promptSlotCandidates(pack: PromptPack, slotId: string, options: PromptDrawOptions, selected = options.selected ?? {}): PromptCard[] {
     const family = options.family && options.family !== "any" ? options.family
         : slotId === "era" ? undefined : selectedTag(pack, selected, "era", "fam:");
     const medium = options.medium && options.medium !== "any" ? options.medium
         : slotId === "style-medium" ? undefined : selectedTag(pack, selected, "style-medium", "med:");
     return pack.hotlist.filter(card => {
-        if (!card.tags.includes(`x:${slotId}`) || card.risk > (options.maxRisk ?? 2) || !adultCard(card)) return false;
+        if (!card.tags.includes(`x:${slotId}`) || card.risk > (options.maxRisk ?? 4) || !adultCard(card)) return false;
         const families = card.tags.filter(tag => tag.startsWith("fam:"));
         if (family && family !== "any" && families.length && !families.includes("fam:any") && !families.includes(`fam:${family}`)) return false;
         const media = card.tags.filter(tag => tag.startsWith("med:"));
@@ -179,7 +227,6 @@ export function promptSlotCandidates(pack: PromptPack, slotId: string, options: 
     });
 }
 
-/** 每个槽使用独立随机流，视图切换和单槽重抽不会扰动其他槽的 seed。 */
 function seededRandom(seed: string): () => number {
     let state = 2166136261;
     for (let index = 0; index < seed.length; index++) state = Math.imul(state ^ seed.charCodeAt(index), 16777619);
@@ -191,18 +238,71 @@ function seededRandom(seed: string): () => number {
     };
 }
 
-function chooseCards(pool: PromptCard[], pick: z.infer<typeof pickSchema>, keep: string[] | undefined, random: () => number): string[] {
+function textOf(value: string | { t: string; w?: number }): string {
+    return typeof value === "string" ? value : value.t;
+}
+
+function chooseWeighted(values: Array<string | { t: string; w?: number }>, random: () => number): string {
+    const total = values.reduce((sum, value) => sum + Math.max(0, typeof value === "string" ? 1 : value.w ?? 1), 0);
+    let remaining = random() * (total || values.length);
+    for (const value of values) {
+        remaining -= Math.max(0, typeof value === "string" ? 1 : value.w ?? 1);
+        if (remaining <= 0) return textOf(value);
+    }
+    return textOf(values[values.length - 1]);
+}
+
+function renderCard(card: PromptCard, random: () => number): string {
+    if (card.tpl && card.vars) {
+        return card.tpl.replace(/\{(\w+)\}/g, (match, key: string) => {
+            const values = card.vars?.[key];
+            return values?.length ? chooseWeighted(values, random) : match;
+        });
+    }
+    const values = [card.en, ...(card.alts ?? [])];
+    return values.length > 1 ? chooseWeighted(values, random) : card.en;
+}
+
+function cardFacetValues(card: PromptCard): Record<string, string[]> {
+    const facets = card.facets ?? CARD_FACETS[card.id];
+    if (facets && typeof facets === "object") {
+        return Object.fromEntries(Object.entries(facets).map(([key, value]) => [
+            key, Array.isArray(value) ? value.map(String) : [String(value)],
+        ]));
+    }
+    return {};
+}
+
+function facetsCompatible(a: PromptCard, chosen: PromptCard[]): boolean {
+    const aFacets = cardFacetValues(a);
+    for (const current of chosen) {
+        const currentFacets = cardFacetValues(current);
+        for (const [key, values] of Object.entries(aFacets)) {
+            const overlap = values.some(value => currentFacets[key]?.includes(value));
+            if (overlap && key.startsWith("exclusive:")) return false;
+        }
+    }
+    return true;
+}
+
+function chooseCards(pool: PromptCard[], pick: z.infer<typeof pickSchema>, keep: string[] | undefined, random: () => number, chosenCards: PromptCard[] = []): PromptCard[] {
     const [minimum, maximum] = Array.isArray(pick) ? pick : [pick, pick];
-    const retained = [...new Set(keep ?? [])].filter(id => pool.some(card => card.id === id));
+    const retained = [...new Set(keep ?? [])].map(id => pool.find(card => card.id === id)).filter((card): card is PromptCard => !!card);
     const requested = keep === undefined ? minimum + Math.floor(random() * (maximum - minimum + 1)) : Math.max(minimum, retained.length);
     const count = Math.min(pool.length, requested, maximum);
     const chosen = retained.slice(0, count);
-    const candidates = pool.filter(card => !chosen.includes(card.id));
+    const candidates = pool.filter(card => !chosen.some(item => item.id === card.id));
     while (chosen.length < count && candidates.length) {
         const index = Math.floor(random() * candidates.length);
-        chosen.push(candidates.splice(index, 1)[0].id);
+        const [candidate] = candidates.splice(index, 1);
+        if (facetsCompatible(candidate, [...chosenCards, ...chosen])) chosen.push(candidate);
     }
     return chosen;
+}
+
+function slotState(options: PromptDrawOptions, slotId: string, visible: boolean): PromptSlotState {
+    if (options.slotStates && Object.hasOwn(options.slotStates, slotId)) return options.slotStates[slotId];
+    return visible ? "random" : "none";
 }
 
 export function drawPrompt(pack: PromptPack, options: PromptDrawOptions): PromptDrawResult {
@@ -214,37 +314,110 @@ export function drawPrompt(pack: PromptPack, options: PromptDrawOptions): Prompt
     const skipped: string[] = [];
     const locked = new Set(options.locked ?? []);
     const cards = new Map(pack.hotlist.map(card => [card.id, card]));
-    const priority = ["era", "style-medium", "cam-shot", "attire-main"];
-    const ordered = [...priority, ...slots.map(slot => slot.id).filter(id => !priority.includes(id))];
+    const states = Object.fromEntries(slots.map(slot => [slot.id, slotState(options, slot.id, visible.has(slot.id))])) as Record<string, PromptSlotState>;
+    const ordered = [...DRAW_PRIORITY, ...slots.map(slot => slot.id).filter(id => !DRAW_PRIORITY.includes(id as typeof DRAW_PRIORITY[number]))];
+    const selectedCards: PromptCard[] = [];
     for (const slotId of ordered) {
-        if (!visible.has(slotId)) continue;
+        if (!visible.has(slotId) && !options.slotStates?.hasOwnProperty(slotId)) continue;
         const slot = slots.find(item => item.id === slotId);
         if (!slot) continue;
+        const state = states[slotId];
+        if (state === "none") { skipped.push(slotId); continue; }
+        if (Array.isArray(state) && state.length === 0) { skipped.push(slotId); continue; }
+        if (options.rerollSlot && options.selected && !Object.hasOwn(options.selected, slotId)
+            && !Object.hasOwn(options.slotStates ?? {}, slotId)) {
+            skipped.push(slotId);
+            continue;
+        }
+        const selectedIds = options.selected?.[slotId] ?? (Array.isArray(state) ? state : undefined);
+        const retained = (locked.has(slotId) || options.rerollSlot !== slotId) && selectedIds
+            ? selectedIds.map(id => cards.get(id)).filter((card): card is PromptCard => !!card
+                && card.tags.includes(`x:${slotId}`))
+            : [];
+        if (retained.length) {
+            selected[slotId] = retained.map(card => card.id);
+            selectedCards.push(...retained);
+            continue;
+        }
         const crop = selectedTag(pack, selected, "cam-shot", "crop:");
-        const cropSkip = crop && pack.taxonomy.cropSkip && Object.hasOwn(pack.taxonomy.cropSkip, crop) ? pack.taxonomy.cropSkip[crop] : undefined;
+        const cropSkip = crop && pack.taxonomy.cropSkip?.[crop];
         const onepiece = selected["attire-main"]?.some(id => cards.get(id)?.tags.includes("kind:onepiece"));
         if (cropSkip?.includes(slotId) || (slotId === "attire-bottom" && onepiece)) {
             skipped.push(slotId);
             continue;
         }
-        const pool = promptSlotCandidates(pack, slotId, options, selected);
-        const retain = locked.has(slotId) || (options.rerollSlot !== undefined && options.rerollSlot !== slotId);
-        let keep: string[] | undefined;
-        if (retain) keep = options.selected && Object.hasOwn(options.selected, slotId) ? options.selected[slotId] : [];
-        const random = seededRandom(`${options.seed}\u0000${slotId}`);
-        if (slot.mode === "sub") {
-            selected[slotId] = (slot.subgroups ?? []).flatMap(group =>
-                chooseCards(pool.filter(card => card.tags.includes(`sg:${group.id}`)), group.pick, keep, random));
-        } else {
-            selected[slotId] = chooseCards(pool, slot.mode === "single" ? 1 : slot.pick ?? [0, 1], keep, random);
+        let pool = promptSlotCandidates(pack, slotId, options, selected);
+        if (state && typeof state === "object" && !Array.isArray(state) && "from" in state) {
+            const ids = new Set(state.from);
+            pool = pool.filter(card => ids.has(card.id));
         }
+        const randomState = state === "random" || (state && typeof state === "object" && !Array.isArray(state) && "from" in state);
+        if (randomState && GACHA_RULES.maleFilter) {
+            pool = pool.filter(card => !card.noRandom && !MALE_EXCLUDE_IDS.has(card.id));
+        }
+        if (randomState && GACHA_RULES.multiFilter) {
+            pool = pool.filter(card => !MULTI_EXCLUDE_IDS.has(card.id));
+        }
+        const random = seededRandom(`${options.seed}\u0000${slotId}`);
+        const keep = options.rerollSlot === slotId ? undefined
+            : locked.has(slotId) || selectedIds !== undefined ? selectedIds ?? [] : undefined;
+        const choices = slot.mode === "sub"
+            ? (slot.subgroups ?? []).flatMap(group => chooseCards(pool.filter(card => card.tags.includes(`sg:${group.id}`)), group.pick, keep, random, selectedCards))
+            : chooseCards(pool, slot.mode === "single" ? 1 : slot.pick ?? [0, 1], keep, random, selectedCards);
+        if (choices.length) {
+            selected[slotId] = choices.map(card => card.id);
+            selectedCards.push(...choices);
+        } else skipped.push(slotId);
     }
-    const chosen = pack.taxonomy.views[options.view].flatMap(slot => (selected[slot] ?? []).flatMap(id => cards.get(id) ?? []));
+    const chosen = pack.taxonomy.views[options.view].flatMap(slot => (selected[slot] ?? []).map(id => cards.get(id)).filter((card): card is PromptCard => !!card));
+    const random = seededRandom(`${options.seed}\u0000render`);
+    const rendered = chosen.map(card => renderCard(card, random));
     return {
         seed: options.seed,
         selected,
         skipped,
-        prompt: ["All depicted people are adults (18 years or older).", chosen.map(card => card.en).join(", ")].filter(Boolean).join(" "),
+        slotStates: states,
+        seedHistory: [options.seed],
+        prompt: ["All depicted people are adults (18 years or older).", rendered.join(", ")].filter(Boolean).join(" "),
         promptZh: ["所有人物均为年满 18 周岁的成年人", ...chosen.map(card => card.zh)].join("，"),
+    };
+}
+
+function keywordText(card: PromptCard): string {
+    const parts = [card.id, card.zh, card.en, ...(card.alts ?? []).map(textOf), ...(card.probe ?? [])];
+    if (card.tpl) parts.push(card.tpl);
+    for (const values of Object.values(card.vars ?? {})) parts.push(...values.map(textOf));
+    return parts.join(" ‖ ").toLowerCase();
+}
+
+/** 将关键词转换为槽位的 {from:[ids]} 状态，可直接传给 drawPrompt。 */
+export function composeKeywords(pack: PromptPack, keywords: string | string[], options: { maxPerSlot?: number } = {}) {
+    const list = (Array.isArray(keywords) ? keywords : keywords.split(/[\s,，、;；|/]+/))
+        .map(value => value.trim().toLowerCase()).filter((value, index, values) => value && values.indexOf(value) === index);
+    const slots: Record<string, { from: string[] }> = {};
+    const hits: Record<string, number> = {};
+    const keywordSlots: Record<string, string[]> = {};
+    const maxPerSlot = options.maxPerSlot && options.maxPerSlot > 0 ? options.maxPerSlot : undefined;
+    for (const slot of promptSlots(pack)) {
+        const ids: string[] = [];
+        for (const card of pack.hotlist.filter(item => item.tags.includes(`x:${slot.id}`))) {
+            const matches = list.filter(keyword => keywordText(card).includes(keyword));
+            if (!matches.length) continue;
+            ids.push(card.id);
+            for (const keyword of matches) (keywordSlots[keyword] ??= []).push(slot.id);
+        }
+        if (ids.length) {
+            const unique = [...new Set(ids)];
+            slots[slot.id] = { from: maxPerSlot ? unique.slice(0, maxPerSlot) : unique };
+            hits[slot.id] = slots[slot.id].from.length;
+        }
+    }
+    return {
+        keywords: list,
+        slots,
+        hits,
+        kw: Object.fromEntries(Object.entries(keywordSlots).map(([keyword, ids]) => [keyword, [...new Set(ids)].length])),
+        totalSlots: Object.keys(slots).length,
+        totalCards: Object.values(hits).reduce((sum, value) => sum + value, 0),
     };
 }

@@ -712,6 +712,7 @@ test("prompt draw uses bounded board permissions, isolates versions and rejects 
         let text = "";
         for await (const chunk of req) text += chunk;
         const body = JSON.parse(text);
+        if (body.action === "admin.resolve") return void reply(404, { error: { code: "CANVAS_NOT_FOUND" } });
         assert.equal(body.action, "resolve");
         resolutions.set(grant, (resolutions.get(grant) ?? 0) + 1);
         if (grant === "outsider" && denied) { denied.ready(); await denied.release; }
@@ -745,8 +746,8 @@ test("prompt draw uses bounded board permissions, isolates versions and rejects 
         assert.equal(response.status, 200);
         const identity = await response.json();
         assert.deepEqual(identity.boardAccess, {
-            boardId, role, canEdit, canManage, canConfigureBilling: false, expiresAt: identity.boardAccess.expiresAt,
-            promptDraw: { enabled: true, maxRisk: 2, revision: "00000000-0000-4000-8000-000000000000" },
+            boardId, role, canEdit, canManage, siteAdmin: false, canConfigureBilling: false, expiresAt: identity.boardAccess.expiresAt,
+            promptDraw: { enabled: true, maxRisk: 4, revision: "00000000-0000-4000-8000-000000000000" },
         });
     }
     const snapshot = await (await call(boardPath + "/document", "viewer")).json();
@@ -754,16 +755,16 @@ test("prompt draw uses bounded board permissions, isolates versions and rejects 
         document: snapshot.document, version: snapshot.version, clientId: "viewer",
     })).status, 403);
     const catalog = (await (await call(boardPath + "/prompt-draw/catalog", "root")).json()).data;
-    assert.equal(catalog.versions[0].cardCount, 1841);
-    assert.equal(catalog.versions[0].slotCount, 70);
+    assert.equal(catalog.versions[0].cardCount, 2104);
+    assert.equal(catalog.versions[0].slotCount, 71);
     for (const grant of ["viewer", "editor", "unprivileged"]) {
         assert.equal((await call(boardPath + "/prompt-draw/catalog", grant, "PUT", { ...catalog.config, enabled: false })).status, 403);
         assert.equal((await call(boardPath + "/prompt-draw/versions", grant, "POST", { revision: catalog.config.revision, pack: {} })).status, 403);
     }
     const beforeDraw = { introspection: introspections.get("editor"), resolution: resolutions.get("editor") };
     const available = (await (await call(boardPath + "/prompt-draw", "editor")).json()).data;
-    assert.equal(available.maxRisk, 2);
-    assert.ok(available.pack.hotlist.every((card: { risk: number }) => card.risk <= 2));
+    assert.equal(available.maxRisk, 4);
+    assert.ok(available.pack.hotlist.every((card: { risk: number }) => card.risk <= 4));
     for (let index = 0; index < 3; index++) {
         const response = await call(boardPath + "/prompt-draw", "editor");
         assert.equal(response.status, 200);
@@ -813,8 +814,8 @@ test("prompt draw uses bounded board permissions, isolates versions and rejects 
     for (const card of ageCards) {
         delete card.minAge;
         if (card.id === "age-01") card.zh = "青春少女感（18–20）";
-        if (card.id === "age-07") Object.assign(card, { zh: "清秀少年", en: "delicate pretty young man" });
-        if (card.id === "age-11") Object.assign(card, { zh: "雌雄莫辨中性", en: "androgynous, gender-ambiguous beauty" });
+        if (card.id === "age-07") Object.assign(card, { zh: "清秀成年男性", en: "delicate pretty adult man" });
+        if (card.id === "age-11") Object.assign(card, { zh: "雌雄莫辨成年中性", en: "androgynous adult, gender-ambiguous beauty" });
     }
     const reimport = await call(boardPath + "/prompt-draw/versions", "manager", "POST", {
         revision: restoredConfig.revision, pack: legacyPack,
@@ -823,20 +824,31 @@ test("prompt draw uses bounded board permissions, isolates versions and rejects 
     const merged = (await reimport.json()).data;
     assert.deepEqual(merged.versions, importedCatalog.versions);
     ageCards[0].zh = "custom age option";
-    assert.equal((await call(boardPath + "/prompt-draw/versions", "manager", "POST", {
+    const customAge = await call(boardPath + "/prompt-draw/versions", "manager", "POST", {
         revision: merged.config.revision, pack: legacyPack,
-    })).status, 400);
+    });
+    assert.equal(customAge.status, 200);
+    const customAgeCatalog = (await customAge.json()).data;
     const invalidAgePack = structuredClone(available.pack);
-    delete invalidAgePack.hotlist.find((card: { tags: string[] }) => card.tags.includes("x:identity-age")).minAge;
+    const invalidAge = invalidAgePack.hotlist.find((card: { tags: string[] }) => card.tags.includes("x:identity-age"));
+    assert.ok(invalidAge);
+    invalidAge.en = "under 18 years old";
     assert.equal((await call(boardPath + "/prompt-draw/versions", "manager", "POST", {
-        revision: merged.config.revision, pack: invalidAgePack,
+        revision: customAgeCatalog.config.revision, pack: invalidAgePack,
     })).status, 400);
     assert.equal((await call(boardPath + "/prompt-draw/versions", "manager", "POST", {
         revision: merged.config.revision, pack: {},
     })).status, 400);
+    const audit = await call(boardPath + "/prompt-draw/audit", "manager");
+    const auditBody = await audit.text();
+    assert.equal(audit.status, 200, auditBody);
+    const auditEntries = (JSON.parse(auditBody) as { data: Array<{ actorId: number; action: string; beforeRevision: string; afterRevision: string }> }).data;
+    assert.ok(auditEntries.length >= 3);
+    assert.ok(auditEntries.every(entry => entry.actorId === 2 && entry.beforeRevision && entry.afterRevision));
+    assert.equal((await call(boardPath + "/prompt-draw/audit", "viewer")).status, 403);
     assert.equal((await call("/api/canvas/boards/other-board/prompt-draw", "root")).status, 404);
     assert.equal((await call("/api/hosted/me?board=" + boardId, "refreshed")).status, 200);
-    assert.equal((await call(boardPath + "/prompt-draw/catalog", "refreshed")).status, 403);
+    assert.equal((await call(boardPath + "/prompt-draw/catalog", "refreshed")).status, 200);
     assert.equal((await call(boardPath + "/prompt-draw", "expired")).headers.get("X-Canvas-Session-Invalid"), "1");
 
     await call("/api/hosted/me", "outsider");

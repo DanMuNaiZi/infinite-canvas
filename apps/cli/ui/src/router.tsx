@@ -25,6 +25,7 @@ export const router = createBrowserRouter([
             { path: "/create", element: <CreatePage /> },
             { path: "/assets", element: <AssetsPage /> },
             { path: "/prompts", element: <PromptsPage /> },
+            { path: "/admin/prompt-draw", lazy: async () => ({ Component: (await import("@infinite-canvas/workbench/pages/admin/prompt-draw")).default }) },
             { path: "/canvas", element: <CanvasPage /> },
             { path: "/canvas/:id", element: <CanvasProjectPage /> },
             { path: "*", element: <NotFound /> },

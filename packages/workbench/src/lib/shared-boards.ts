@@ -10,6 +10,7 @@ export type SharedBoard = {
     billingEnabled: boolean;
     canConfigureBilling?: boolean;
     canManageSharing?: boolean;
+    siteAdmin?: boolean;
     active: boolean;
 };
 export type BoardMember = {
@@ -31,6 +32,7 @@ export type BoardStatus = {
     role?: BoardRole;
     canConfigureBilling?: boolean;
     canManageSharing?: boolean;
+    siteAdmin?: boolean;
     unavailable?: boolean;
     conflict?: { version: string };
 };
@@ -78,21 +80,28 @@ function syncBoardPermissions() {
     if (!scopedBoard) return;
     const access = getHostedBoardPermissions();
     if (!access || access.boardId !== scopedBoard) {
-        setBoardStatus({ unavailable: true, role: undefined, canManageSharing: false, canConfigureBilling: false, promptDraw: undefined });
+        setBoardStatus({ unavailable: true, role: undefined, siteAdmin: false, canManageSharing: false, canConfigureBilling: false, promptDraw: undefined });
         return;
     }
     setBoardStatus({
         role: access.role, canManageSharing: access.canManage, canConfigureBilling: access.canConfigureBilling,
-        promptDraw: access.promptDraw, unavailable: false,
+        siteAdmin: access.siteAdmin === true, promptDraw: access.promptDraw, unavailable: false,
     });
 }
 subscribeHostedPermissions(syncBoardPermissions);
 
 export const boardsEndpoint = "/api/canvas/boards";
 export const boardEndpoint = (id: string) => boardsEndpoint + "/" + encodeURIComponent(id);
+export const adminBoardsEndpoint = "/api/canvas/boards/admin";
 export const sharedBoardListQuery = {
     queryKey: ["hosted-shared-boards"] as const,
     queryFn: ({ signal }: { signal: AbortSignal }) => readSharedBoards(signal),
+    enabled: isHostedCanvas,
+};
+
+export const adminBoardListQuery = {
+    queryKey: ["hosted-admin-shared-boards"] as const,
+    queryFn: ({ signal }: { signal: AbortSignal }) => readAdminSharedBoards(signal),
     enabled: isHostedCanvas,
 };
 
@@ -115,6 +124,16 @@ export async function readSharedBoards(signal: AbortSignal) {
     if (!response.ok) throw new Error("暂时无法读取共享画板。");
     const { data, canManageSharing } = await response.json() as { data: SharedBoard[]; canManageSharing?: boolean };
     return { boards: data, canManageSharing: canManageSharing === true };
+}
+
+export async function readAdminSharedBoards(signal: AbortSignal) {
+    if (!isHostedCanvas) return null;
+    const response = await fetchHosted(adminBoardsEndpoint, { signal });
+    if (response.status === 404) return null;
+    if (response.status === 403) throw new Error("当前账号没有跨画布管理权限。");
+    if (!response.ok) throw new Error("暂时无法读取全部共享画板。");
+    const { data, canManageSharing, siteAdmin } = await response.json() as { data: SharedBoard[]; canManageSharing?: boolean; siteAdmin?: boolean };
+    return { boards: data, canManageSharing: canManageSharing === true, siteAdmin: siteAdmin === true };
 }
 
 export function boardJson(method: string, value: unknown): RequestInit {

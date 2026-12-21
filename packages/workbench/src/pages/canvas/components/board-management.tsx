@@ -74,6 +74,7 @@ export function BoardManagement({ id, onClose }: { id: string; onClose: () => vo
     });
     const board = details.isFetchedAfterMount && details.isSuccess ? details.data : undefined;
     const owner = board?.role === "owner";
+    const canAssignManager = owner || board?.siteAdmin === true;
     const canManage = !!board && canManageBoard(board);
     const access = useQuery({
         queryKey: ["hosted-board-members", id], enabled: canManage, staleTime: 0,
@@ -184,10 +185,10 @@ export function BoardManagement({ id, onClose }: { id: string; onClose: () => vo
     }
 
     function memberActions(member: BoardMember) {
-        if (!owner && member.role === "manager") return <span>管理员</span>;
+        if (!canAssignManager && member.role === "manager") return <span>管理员</span>;
         const name = (member.subjectKind === "group" ? "分组 " : "用户 ") + member.subject;
         return <div className="flex items-center gap-1">
-            <RoleSelect label={`${name} 的权限`} value={member.role} owner={owner} disabled={busy}
+            <RoleSelect label={`${name} 的权限`} value={member.role} owner={canAssignManager} disabled={busy}
                 onChange={(next) => void update("/acl", "PUT", { ...member, role: next })} />
             <Button variant="ghost" size="icon-sm" className="text-muted-foreground hover:text-destructive"
                 title="移除权限" aria-label={`移除${name}的权限`} disabled={busy} onClick={() => show({ kind: "remove", member })}><Trash2 /></Button>
@@ -284,7 +285,7 @@ export function BoardManagement({ id, onClose }: { id: string; onClose: () => vo
                     <Input required value={subject} onChange={(event) => setSubject(event.target.value)} disabled={busy}
                         inputMode={edit.subjectKind === "user" ? "numeric" : undefined} pattern={edit.subjectKind === "user" ? "[1-9][0-9]*" : undefined} />
                 </label>
-                <div className="flex items-center justify-between">画板权限<RoleSelect label="画板权限" value={role} owner={owner} disabled={busy} onChange={setRole} /></div>
+                <div className="flex items-center justify-between">画板权限<RoleSelect label="画板权限" value={role} owner={canAssignManager} disabled={busy} onChange={setRole} /></div>
                 <p className="text-muted-foreground">{role === "manager" ? "管理员还需主站授予「管理画布共享」权限，才能管理成员和额度。" :
                     role === "editor" ? "可编辑画板。生图需要另行授权。" : "可查看画板、素材和对话。"}</p>
                 {alert}

@@ -26,6 +26,17 @@ export const toolNames = [
     "prompts_search",
     "assets_list",
     "assets_add",
+    "prompt_draw_get_catalog",
+    "prompt_draw_list_versions",
+    "prompt_draw_preview",
+    "prompt_draw_set_config",
+    "prompt_draw_import_version",
+    "prompt_draw_activate_version",
+    "prompt_draw_rollback",
+    "board_summary",
+    "board_members",
+    "board_member_put",
+    "board_member_delete",
 ] as const;
 export type ToolName = (typeof toolNames)[number];
 
@@ -77,6 +88,22 @@ const generationFlowSchema = z.object({
     referenceNodeIds: z.array(z.string()).optional().describe("已有参考节点或组节点的 ID。组会展开为其中有效的文本、图片、视频和音频，同一素材不重复使用。"),
 });
 
+const promptDrawSelectionSchema = z.record(z.string(), z.array(z.string())).optional();
+const promptDrawPreviewSchema = z.object({
+    view: z.enum(["minimal", "fast", "common", "full"]).optional(),
+    seed: z.string().min(1).optional(),
+    family: z.string().optional(),
+    medium: z.string().optional(),
+    maxRisk: z.number().int().min(0).max(5).optional(),
+    selected: promptDrawSelectionSchema,
+    locked: z.array(z.string()).optional(),
+    rerollSlot: z.string().optional(),
+});
+const confirmedWriteSchema = z.object({
+    confirm: z.literal(true),
+    expectedRevision: z.string().min(1),
+});
+
 export const toolInputSchemas = {
     canvas_get_state: z.object({ ids: z.array(z.string()).optional(), types: z.array(nodeTypeSchema).optional(), selectedOnly: z.boolean().optional(), groupId: z.string().optional(), keyword: z.string().optional(), includeConnections: z.boolean().optional(), offset: z.number().int().min(0).optional() }),
     canvas_get_nodes: z.object({ ids: z.array(z.string()).min(1).max(50) }),
@@ -91,6 +118,29 @@ export const toolInputSchemas = {
     prompts_search: z.object({ keyword: z.string().optional(), category: z.string().optional(), tags: z.array(z.string()).optional(), page: z.number().optional(), pageSize: z.number().optional() }),
     assets_list: z.object({ ids: z.array(z.string()).optional(), includeContent: z.boolean().optional(), kind: z.enum(["all", "text", "image", "video"]).optional(), keyword: z.string().optional(), page: z.number().optional(), pageSize: z.number().optional() }),
     assets_add: z.object({ kind: z.enum(["text", "image"]), title: z.string(), content: z.string().optional(), imageUrl: z.string().optional(), source: z.string().optional(), note: z.string().optional() }),
+    prompt_draw_get_catalog: z.object({}),
+    prompt_draw_list_versions: z.object({}),
+    prompt_draw_preview: promptDrawPreviewSchema,
+    prompt_draw_set_config: confirmedWriteSchema.extend({
+        enabled: z.boolean().optional(),
+        maxRisk: z.number().int().min(0).max(5).optional(),
+        activeVersion: z.string().optional(),
+        disabledVersions: z.array(z.string()).optional(),
+    }),
+    prompt_draw_import_version: confirmedWriteSchema.extend({ pack: z.unknown().refine(value => value !== undefined, "pack is required") }),
+    prompt_draw_activate_version: confirmedWriteSchema.extend({ versionId: z.string().min(1) }),
+    prompt_draw_rollback: confirmedWriteSchema.extend({ versionId: z.string().min(1) }),
+    board_summary: z.object({}),
+    board_members: z.object({}),
+    board_member_put: confirmedWriteSchema.extend({
+        subjectKind: z.enum(["user", "group"]),
+        subject: z.string().min(1),
+        role: z.enum(["manager", "editor", "viewer"]),
+    }),
+    board_member_delete: confirmedWriteSchema.extend({
+        subjectKind: z.enum(["user", "group"]),
+        subject: z.string().min(1),
+    }),
 } satisfies Record<ToolName, z.AnyZodObject>;
 
 export const toolDescriptions: Record<ToolName, string> = {
@@ -107,4 +157,15 @@ export const toolDescriptions: Record<ToolName, string> = {
     prompts_search: "搜索提示词库（第三方提示词合集），支持 keyword、category、tags 过滤和 page/pageSize 分页，返回标题、提示词、分类与标签。",
     assets_list: "列出用户「我的素材」，支持 ids、kind、keyword 和分页。默认只返回标识与摘要；includeContent=true 按需读取文本原文（此时每页最多 20 条）或图片存储标识和尺寸，不返回媒体编码。",
     assets_add: "向「我的素材」新增素材。kind=text 时用 content 传文本内容；kind=image 时用 imageUrl 传图片地址或 dataURL。可附带 title、source、note。",
+    prompt_draw_get_catalog: "读取当前共享画布的提示词抽卡配置、词库版本和 revision。工具只访问当前已打开的画布。",
+    prompt_draw_list_versions: "列出当前共享画布可用的提示词词库版本及启停状态。",
+    prompt_draw_preview: "使用当前共享画布词库预览一次抽卡结果。支持视图、seed、风格族、媒介、风险上限、锁定槽位和单槽重抽。",
+    prompt_draw_set_config: "修改当前共享画布的抽卡开关、风险上限或激活版本。写入必须提供 confirm=true 和 expectedRevision。",
+    prompt_draw_import_version: "向当前共享画布导入并校验提示词词库 JSON。写入必须提供 confirm=true 和 expectedRevision。",
+    prompt_draw_activate_version: "切换当前共享画布的激活词库版本。写入必须提供 confirm=true 和 expectedRevision。",
+    prompt_draw_rollback: "将当前共享画布切换到指定的历史词库版本。写入必须提供 confirm=true 和 expectedRevision。",
+    board_summary: "读取当前共享画布的标题、角色、编辑权限、管理权限和抽卡状态。",
+    board_members: "读取当前共享画布的成员和生图额度授权。",
+    board_member_put: "修改当前共享画布成员角色。写入必须提供 confirm=true 和 expectedRevision。",
+    board_member_delete: "删除当前共享画布成员。写入必须提供 confirm=true 和 expectedRevision。",
 };

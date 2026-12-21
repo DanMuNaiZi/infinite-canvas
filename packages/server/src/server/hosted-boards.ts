@@ -22,7 +22,13 @@ const boardSchema = z.object({
     billingEnabled: z.boolean(), active: z.boolean(), state: z.enum(["pending", "active", "deleted"]).optional(),
     canConfigureBilling: z.boolean().optional(),
 });
-type Board = z.infer<typeof boardSchema> & { canManageSharing?: boolean };
+type Board = z.infer<typeof boardSchema> & {
+    canManageSharing?: boolean;
+    siteAdmin?: boolean;
+    adminMembers?: Array<{ subjectKind: "user" | "group"; subject: string; role: "manager" | "editor" | "viewer" }>;
+    adminGrants?: Array<{ userId: number; limit: number; used: number; reserved: number; expiresAt: number; enabled: boolean }>;
+};
+type BoardResolution = { board?: Board; failure?: { status: number; retryAfter: string | null } };
 const boardResponse = z.object({ data: boardSchema, canManageSharing: z.boolean().optional() });
 const boardList = boardResponse.extend({ data: z.array(boardSchema) });
 const modelList = z.object({
@@ -41,6 +47,17 @@ const subject = z.object({ subjectKind: z.enum(["user", "group"]), subject: z.st
 const memberWrite = subject.extend({ role: z.enum(["manager", "editor", "viewer"]) });
 const grantSubject = z.object({ userId: z.number().int().safe().positive() }).strict();
 const grantWrite = grantSubject.extend({ limit: z.number().int().safe().nonnegative(), expiresAt: z.number().int().safe().positive() });
+const adminResolveResponse = z.object({
+    data: z.object({
+        board: boardSchema,
+        members: z.array(memberWrite),
+        grants: z.array(z.object({
+            userId: z.number().int().positive(), limit: z.number().int().safe().nonnegative(), used: z.number().int().safe().nonnegative(),
+            reserved: z.number().int().safe().nonnegative(), expiresAt: z.number().int(), enabled: z.boolean(),
+        })),
+    }),
+    siteAdmin: z.boolean().optional(),
+}).passthrough();
 const ownGrants = z.object({ data: z.object({ grants: z.array(z.object({
     userId: z.number().int().positive(), enabled: z.boolean(), expiresAt: z.number().int(),
 })) }) });
@@ -113,7 +130,7 @@ function allowEdit(board: Board) {
 }
 
 function allowMembers(board: Board) {
-    return board.canManageSharing === true && (board.role === "manager" || board.role === "owner");
+    return board.siteAdmin === true || (board.canManageSharing === true && (board.role === "manager" || board.role === "owner"));
 }
 
 function rewriteScopedStorage(app: Express, req: Request, res: Response, rest: string, next: (error?: unknown) => void) {
@@ -144,7 +161,6 @@ export function createHostedBoards(options: {
     const uploadChecks = new WeakMap<Request, () => Promise<void>>();
     const parseJSON = express.json({ limit: "30mb", inflate: false });
     const promptDraw = createPromptDrawService(options.dataDir);
-    type BoardResolution = Awaited<ReturnType<typeof resolveBoard>>;
     const access = new Map<string, { result: BoardResolution; expiresAt: number }>();
     const resolving = new Map<string, ReturnType<typeof resolveBoard>>();
 
@@ -209,15 +225,51 @@ export function createHostedBoards(options: {
         if (auth.expiresAt * 1000 <= Date.now()) throw Object.assign(new Error("Canvas Grant expired."), { status: 401 });
     }
 
-    async function resolveBoard(auth: BoardIdentity, boardId: string) {
+    async function resolveBoard(auth: BoardIdentity, boardId: string): Promise<BoardResolution> {
         const response = await metadata(auth, { action: "resolve", id: boardId });
         if (!response.ok) {
             const failure = { status: response.status, retryAfter: response.headers.get("retry-after") };
             await response.body?.cancel();
+            if (response.status === 403 || response.status === 404) {
+                const admin = await metadata(auth, { action: "admin.resolve", id: boardId });
+                if (admin.ok) {
+                    const parsed = adminResolveResponse.safeParse(await admin.json());
+                    if (parsed.success && parsed.data.data.board.id === boardId && parsed.data.data.board.active && parsed.data.siteAdmin === true) {
+                        return {
+                            board: {
+                                ...parsed.data.data.board,
+                                canManageSharing: true,
+                                siteAdmin: true,
+                                adminMembers: parsed.data.data.members,
+                                adminGrants: parsed.data.data.grants,
+                            },
+                        };
+                    }
+                } else await admin.body?.cancel();
+            }
             return { failure };
         }
         const { data: board, canManageSharing } = decodeGateway(boardResponse, await response.json());
-        return board.id === boardId && board.active ? { board: { ...board, canManageSharing: canManageSharing === true } } : {};
+        if (board.id !== boardId || !board.active) return {};
+        if (canManageSharing === true && board.role !== "owner" && board.role !== "manager") {
+            const admin = await metadata(auth, { action: "admin.resolve", id: boardId });
+            if (admin.ok) {
+                const parsed = adminResolveResponse.safeParse(await admin.json());
+                if (parsed.success && parsed.data.data.board.id === boardId && parsed.data.data.board.active &&
+                    parsed.data.siteAdmin === true) {
+                    return {
+                        board: {
+                            ...parsed.data.data.board,
+                            canManageSharing: true,
+                            siteAdmin: true,
+                            adminMembers: parsed.data.data.members,
+                            adminGrants: parsed.data.data.grants,
+                        },
+                    };
+                }
+            } else await admin.body?.cancel();
+        }
+        return { board: { ...board, canManageSharing: canManageSharing === true } };
     }
 
     async function currentBoard(auth: BoardIdentity, boardId: string) {
@@ -502,6 +554,10 @@ export function createHostedBoards(options: {
     async function dispatch(req: Request, res: Response, auth: BoardRequest, next: (error?: unknown) => void) {
         const suffix = req.path.slice(prefix.length);
         const method = req.method === "HEAD" ? "GET" : req.method;
+        if (suffix === "/admin") {
+            if (method !== "GET") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
+            return sendGateway(res, await metadata(auth, { action: "admin.list" }));
+        }
         if (!suffix || suffix === "/") {
             if (method === "GET") {
                 const response = await metadata(auth, { action: "list" });
@@ -549,19 +605,26 @@ export function createHostedBoards(options: {
         if (resolved.response) return sendGateway(res, resolved.response);
         const { board } = resolved;
         if (!board) return sendError(res, 404, "BOARD_NOT_FOUND");
-        if (rest === "/prompt-draw" || rest === "/prompt-draw/catalog" || rest === "/prompt-draw/versions") {
+        if (rest === "/prompt-draw" || rest === "/prompt-draw/audit" ||
+            rest === "/prompt-draw/catalog" || rest === "/prompt-draw/versions") {
             if (rest === "/prompt-draw") {
                 if (method !== "GET") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
                 const current = await promptDraw.pack(board.id);
                 assertActive(auth);
                 return void res.json({ data: { pack: current.pack, maxRisk: current.config.maxRisk, revision: current.config.revision } });
             }
-            if (!allowMembers(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+            if (rest === "/prompt-draw/audit") {
+                if (method !== "GET") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
+                if (!allowMembers(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
+                assertActive(auth);
+                return void res.json({ data: await promptDraw.audit(board.id) });
+            }
             if (method === "GET" && rest === "/prompt-draw/catalog") {
                 const catalog = await promptDraw.catalog(board.id);
                 assertActive(auth);
                 return void res.json({ data: catalog });
             }
+            if (!allowMembers(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
             if ((method !== "PUT" || rest !== "/prompt-draw/catalog") && (method !== "POST" || rest !== "/prompt-draw/versions")) {
                 return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
             }
@@ -595,7 +658,7 @@ export function createHostedBoards(options: {
             if (!allowMembers(board) || !board.canConfigureBilling) return sendError(res, 403, "BOARD_ACCESS_DENIED");
             await readBody(req, res);
             const { enabled } = billingPatch.parse(req.body);
-            return sendGateway(res, await metadata(auth, { action: "billing.set", id: boardId, enabled }));
+            return sendGateway(res, await metadata(auth, { action: board.siteAdmin ? "admin.billing.set" : "billing.set", id: boardId, enabled }));
         }
         if (rest === "/generations/resolve") {
             if (method !== "POST") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
@@ -606,15 +669,24 @@ export function createHostedBoards(options: {
         }
         if (rest === "/acl" || rest === "/generation-grants") {
             if (method === "GET" && rest === "/generation-grants") {
+                if (board.siteAdmin) return sendGateway(res, await metadata(auth, { action: "admin.members.get", id: boardId }));
                 return sendGateway(res, await metadata(auth, { action: "grant.self", id: boardId }));
             }
             if (!allowMembers(board)) return sendError(res, 403, "BOARD_ACCESS_DENIED");
-            if (method === "GET") return sendGateway(res, await metadata(auth, { action: "members", id: boardId }));
+            if (method === "GET") {
+                return sendGateway(res, await metadata(auth, { action: board.siteAdmin ? "admin.members.get" : "members", id: boardId }));
+            }
             if (method !== "PUT" && method !== "DELETE") return sendError(res, 405, "BOARD_METHOD_NOT_ALLOWED");
+            const expectedRevision = req.get("X-Canvas-Expected-Revision");
+            if (expectedRevision && expectedRevision !== (await promptDraw.summary(board.id)).revision) {
+                return sendError(res, 409, "BOARD_VERSION_CONFLICT");
+            }
             await readBody(req, res);
             const fields = rest === "/acl" ? (method === "PUT" ? memberWrite : subject).parse(req.body)
                 : (method === "PUT" ? grantWrite : grantSubject).parse(req.body);
-            const action = (rest === "/acl" ? "member." : "grant.") + (method === "PUT" ? "put" : "delete");
+            const action = board.siteAdmin
+                ? "admin." + (rest === "/acl" ? "member." : "grant.") + (method === "PUT" ? "put" : "delete")
+                : (rest === "/acl" ? "member." : "grant.") + (method === "PUT" ? "put" : "delete");
             return sendGateway(res, await metadata(auth, { ...fields, action, id: boardId }));
         }
 
@@ -728,7 +800,7 @@ export function createHostedBoards(options: {
             return {
                 boardId, role: current.board.role, canEdit: allowEdit(current.board),
                 canManage: allowMembers(current.board), canConfigureBilling: current.board.canConfigureBilling === true,
-                promptDraw: draw, expiresAt: auth.expiresAt,
+                siteAdmin: current.board.siteAdmin === true, promptDraw: draw, expiresAt: auth.expiresAt,
             };
         },
         async handle(req: Request, res: Response, auth: BoardRequest, next: (error?: unknown) => void) {

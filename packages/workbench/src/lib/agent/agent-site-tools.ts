@@ -12,6 +12,10 @@ import type { CanvasAgentSnapshot } from "@workbench/lib/canvas/canvas-agent-ops
 import { useAssetStore, type Asset } from "@workbench/stores/use-asset-store";
 import { modelOptionLabel, selectableModelsByCapability, useConfigStore } from "@workbench/stores/use-config-store";
 import { readWorkbenchStatus, type GenerationStatus } from "@workbench/services/generation-records";
+import { drawPrompt, type PromptDrawOptions, type PromptSelection } from "@infinite-canvas/shared/prompt-draw";
+import { boardData, boardEndpoint, getBoardStatus, hostedBoardScope, type BoardMembers } from "@workbench/lib/shared-boards";
+import { promptDrawData, type PromptDrawPackResponse } from "@workbench/lib/prompt-draw";
+import type { PromptDrawCatalog } from "@infinite-canvas/shared/prompt-draw-admin";
 
 export const SITE_TOOL_NAMES = [
     "canvas_list_models",
@@ -22,6 +26,17 @@ export const SITE_TOOL_NAMES = [
     "prompts_search",
     "assets_list",
     "assets_add",
+    "prompt_draw_get_catalog",
+    "prompt_draw_list_versions",
+    "prompt_draw_preview",
+    "prompt_draw_set_config",
+    "prompt_draw_import_version",
+    "prompt_draw_activate_version",
+    "prompt_draw_rollback",
+    "board_summary",
+    "board_members",
+    "board_member_put",
+    "board_member_delete",
 ] as const;
 
 export type SiteToolName = (typeof SITE_TOOL_NAMES)[number];
@@ -32,10 +47,69 @@ export function isSiteTool(name: string): name is SiteToolName {
 
 type SiteToolInput = Record<string, unknown>;
 type SiteToolContext = { canvasSnapshot?: CanvasAgentSnapshot | null; signal?: AbortSignal };
-type GenerationStatusItem = { id: string; source: "canvas" | "image" | "video"; status: GenerationStatus; kind?: string; taskIds?: string[]; title?: string; updatedAt?: string; successCount?: number; failCount?: number; error?: string };
+type GenerationStatusItem = { id: string; source: "canvas" | "image" | "video" | "audio"; status: GenerationStatus; kind?: string; taskIds?: string[]; title?: string; updatedAt?: string; successCount?: number; failCount?: number; error?: string };
 
 export async function runSiteTool(name: SiteToolName, input: SiteToolInput, context: SiteToolContext = {}): Promise<unknown> {
     switch (name) {
+        case "prompt_draw_get_catalog":
+            return readPromptDrawCatalog(context);
+        case "prompt_draw_list_versions": {
+            const catalog = await readPromptDrawCatalog(context);
+            return { revision: catalog.config.revision, activeVersion: catalog.config.activeVersion, versions: catalog.versions.map(version => ({
+                ...version, enabled: !catalog.config.disabledVersions.includes(version.id),
+            })) };
+        }
+        case "prompt_draw_preview": {
+            const boardId = requireBoardScope(context);
+            const response = await promptDrawData<PromptDrawPackResponse>(boardId, "", { signal: context.signal });
+            const options: PromptDrawOptions = {
+                view: input.view === "minimal" || input.view === "fast" || input.view === "common" || input.view === "full" ? input.view : "common",
+                seed: typeof input.seed === "string" && input.seed ? input.seed : crypto.randomUUID(),
+                family: typeof input.family === "string" ? input.family : undefined,
+                medium: typeof input.medium === "string" ? input.medium : undefined,
+                maxRisk: typeof input.maxRisk === "number" ? input.maxRisk : response.maxRisk,
+                selected: isPromptSelection(input.selected) ? input.selected : undefined,
+                locked: Array.isArray(input.locked) ? input.locked.filter((value): value is string => typeof value === "string") : undefined,
+                rerollSlot: typeof input.rerollSlot === "string" ? input.rerollSlot : undefined,
+            };
+            return drawPrompt(response.pack, options);
+        }
+        case "prompt_draw_set_config":
+            return updatePromptDrawConfig(input, context, (catalog) => ({
+                ...catalog.config,
+                ...(typeof input.enabled === "boolean" ? { enabled: input.enabled } : {}),
+                ...(typeof input.maxRisk === "number" ? { maxRisk: input.maxRisk } : {}),
+                ...(typeof input.activeVersion === "string" ? { activeVersion: input.activeVersion } : {}),
+                ...(Array.isArray(input.disabledVersions) ? { disabledVersions: input.disabledVersions.filter((value): value is string => typeof value === "string") } : {}),
+            }));
+        case "prompt_draw_activate_version":
+            return updatePromptDrawConfig(input, context, catalog => ({ ...catalog.config, activeVersion: String(input.versionId) }));
+        case "prompt_draw_rollback":
+            return updatePromptDrawConfig(input, context, catalog => ({ ...catalog.config, activeVersion: String(input.versionId) }));
+        case "prompt_draw_import_version": {
+            const boardId = requireBoardScope(context);
+            const catalog = await readPromptDrawCatalog(context);
+            requireConfirmedWrite(input, catalog.config.revision);
+            return boardData<PromptDrawCatalog>(boardEndpoint(boardId) + "/prompt-draw/versions", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ revision: catalog.config.revision, pack: input.pack }),
+                signal: context.signal,
+            });
+        }
+        case "board_summary": {
+            const boardId = requireBoardScope(context);
+            const board = await boardData<Record<string, unknown>>(boardEndpoint(boardId), { signal: context.signal });
+            return { boardId, ...board, permissions: getBoardStatus() };
+        }
+        case "board_members": {
+            const boardId = requireBoardScope(context);
+            return boardData<BoardMembers>(boardEndpoint(boardId) + "/acl", { signal: context.signal });
+        }
+        case "board_member_put":
+            return updateBoardMember(input, context, "PUT");
+        case "board_member_delete":
+            return updateBoardMember(input, context, "DELETE");
         case "canvas_list_models": {
             const { config } = useConfigStore.getState();
             const capabilities = input.capability ? [input.capability as "text" | "image" | "video" | "audio"] : ["text", "image", "video", "audio"] as const;
@@ -102,10 +176,63 @@ export async function runSiteTool(name: SiteToolName, input: SiteToolInput, cont
     }
 }
 
+function requireBoardScope(context: SiteToolContext) {
+    const boardId = hostedBoardScope();
+    if (!boardId || !context.canvasSnapshot || context.canvasSnapshot.projectId !== boardId) throw new Error("CANVAS_NOT_OPEN");
+    const status = getBoardStatus();
+    if (status.unavailable) throw new Error("BOARD_ACCESS_DENIED");
+    return boardId;
+}
+
+async function readPromptDrawCatalog(context: SiteToolContext) {
+    const boardId = requireBoardScope(context);
+    return promptDrawData<PromptDrawCatalog>(boardId, "/catalog", { signal: context.signal });
+}
+
+function requireConfirmedWrite(input: SiteToolInput, revision: string) {
+    if (input.confirm !== true) throw new Error("CONFIRMATION_REQUIRED");
+    if (typeof input.expectedRevision !== "string" || input.expectedRevision !== revision) throw new Error("PROMPT_DRAW_VERSION_CONFLICT");
+}
+
+async function updatePromptDrawConfig(input: SiteToolInput, context: SiteToolContext, update: (catalog: PromptDrawCatalog) => PromptDrawCatalog["config"]) {
+    const boardId = requireBoardScope(context);
+    const catalog = await readPromptDrawCatalog(context);
+    requireConfirmedWrite(input, catalog.config.revision);
+    return promptDrawData<PromptDrawCatalog>(boardId, "/catalog", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(update(catalog)),
+        signal: context.signal,
+    });
+}
+
+async function updateBoardMember(input: SiteToolInput, context: SiteToolContext, method: "PUT" | "DELETE") {
+    const boardId = requireBoardScope(context);
+    const catalog = await readPromptDrawCatalog(context);
+    requireConfirmedWrite(input, catalog.config.revision);
+    const payload = {
+        subjectKind: input.subjectKind,
+        subject: input.subject,
+        ...(method === "PUT" ? { role: input.role } : {}),
+    };
+    const headers = new Headers({ "Content-Type": "application/json" });
+    headers.set("X-Canvas-Expected-Revision", String(input.expectedRevision));
+    return boardData<BoardMembers | undefined>(boardEndpoint(boardId) + "/acl", {
+        method,
+        headers,
+        body: JSON.stringify(payload),
+        signal: context.signal,
+    });
+}
+
+function isPromptSelection(value: unknown): value is PromptSelection {
+    return !!value && typeof value === "object" && Object.values(value).every(item => Array.isArray(item) && item.every(id => typeof id === "string"));
+}
+
 /** 把素材转换为画布新增节点的参数。 */
 function assetNode(asset: Asset) {
     const item = toCanvasAssetInput(asset);
-    if (item.kind === "text") return { nodeType: "text" as const, title: item.title, metadata: { content: item.content, status: "success" } };
+    if (item.kind === "text") return { nodeType: "text" as const, title: item.title, metadata: { content: item.content, status: "success" as const } };
     if (item.kind === "image") return { nodeType: "image" as const, title: item.title, ...fitNodeSize(item.width, item.height), metadata: imageMetadata(item) };
     if (item.kind === "video") return { nodeType: "video" as const, title: item.title, ...fitNodeSize(item.width || 640, item.height || 360, 420, 420), metadata: videoMetadata(item) };
     return { nodeType: "audio" as const, title: item.title, metadata: audioMetadata(item) };

@@ -21,16 +21,18 @@ function cardForSlot(pack: PromptPack, slotId: string, predicate: (card: PromptP
 }
 
 test("character gacha pack keeps its expected size, unique IDs, and four view definitions", () => {
-    assert.equal(builtin.hotlist.length, 1841);
-    assert.equal(filterPromptPack(builtin, 5).hotlist.length, 1841);
-    assert.equal(filterPromptPack(builtin).hotlist.length, builtin.hotlist.filter(card => card.risk <= 2).length);
-    assert.equal(promptSlots(builtin).length, 70);
+    assert.equal(builtin.hotlist.length, 2104);
+    assert.equal(filterPromptPack(builtin, 5).hotlist.length, 2101);
+    assert.equal(filterPromptPack(builtin).hotlist.length, builtin.hotlist.filter(card => card.risk <= 4
+        && !/under\s*18|未成年|儿童|schoolgirl/i.test(`${card.zh} ${card.en}`)).length);
+    assert.equal(promptSlots(builtin).length, 71);
+    assert.equal(builtin.taxonomy.groups.length, 11);
     assert.deepEqual(
         Object.fromEntries(Object.entries(builtin.taxonomy.views).map(([view, slots]) => [view, slots.length])),
-        { minimal: 4, fast: 12, common: 40, full: 70 },
+        { minimal: 5, fast: 13, common: 41, full: 71 },
     );
     assert.equal(new Set(builtin.hotlist.map(card => card.id)).size, builtin.hotlist.length);
-    assert.equal(new Set(promptSlots(builtin).map(slot => slot.id)).size, 70);
+    assert.equal(new Set(promptSlots(builtin).map(slot => slot.id)).size, 71);
 
     const duplicate = structuredClone(builtin);
     duplicate.hotlist[1].id = duplicate.hotlist[0].id;
@@ -40,11 +42,11 @@ test("character gacha pack keeps its expected size, unique IDs, and four view de
     missingSlot.taxonomy.views.fast.push("missing-slot");
     assert.throws(() => parsePromptPack(missingSlot), /不存在的槽位/);
 
-    const missingAge = structuredClone(builtin);
-    const ageCard = missingAge.hotlist.find(card => card.tags.includes("x:identity-age"));
+    const underage = structuredClone(builtin);
+    const ageCard = underage.hotlist.find(card => card.tags.includes("x:identity-age"));
     assert.ok(ageCard);
-    delete ageCard.minAge;
-    assert.throws(() => parsePromptPack(missingAge), /minAge/);
+    ageCard.en = "under 18 years old";
+    assert.equal(filterPromptPack(underage, 5).hotlist.some(card => card.id === ageCard.id), false);
 });
 
 test("all prompt views produce deterministic selections restricted to their taxonomy slots", () => {
@@ -71,7 +73,7 @@ test("risk, age, family, and medium filters constrain the candidate pool and dra
 
     const ageCards = promptSlotCandidates(pack, "identity-age", { view: "full", seed: "age", maxRisk: 1 });
     assert.ok(ageCards.length > 0);
-    assert.ok(ageCards.every(card => card.minAge !== undefined && card.minAge >= 18));
+    assert.ok(ageCards.every(card => !/under\s*18|未成年|儿童|schoolgirl/i.test(`${card.zh} ${card.en}`)));
 
     const selected: PromptSelection = {
         era: [cardForSlot(pack, "era", card => card.tags.includes("fam:east")).id],
@@ -103,7 +105,7 @@ test("risk, age, family, and medium filters constrain the candidate pool and dra
             assert.ok(!families.length || families.includes("fam:any") || families.includes("fam:east"));
             const media = card.tags.filter(tag => tag.startsWith("med:"));
             assert.ok(!media.length || media.includes("med:anime"));
-            if (card.tags.includes("x:identity-age")) assert.ok(card.minAge !== undefined && card.minAge >= 18);
+            if (card.tags.includes("x:identity-age")) assert.ok(!/under\s*18|未成年|儿童|schoolgirl/i.test(`${card.zh} ${card.en}`));
         }
     }
 

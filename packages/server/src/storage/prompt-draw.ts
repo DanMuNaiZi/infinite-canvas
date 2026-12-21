@@ -3,8 +3,8 @@ import { mkdir, open, realpath, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { tryLock } from "fs-native-extensions";
 import {
-    PromptDrawError, promptDrawCatalogSchema, promptDrawVersionIdSchema,
-    type PromptDrawCatalog,
+    PromptDrawError, promptDrawAuditSchema, promptDrawCatalogSchema, promptDrawVersionIdSchema,
+    type PromptDrawAuditEntry, type PromptDrawCatalog,
 } from "@infinite-canvas/shared/prompt-draw-admin";
 import { readDiskJson, writeDiskJson } from "./records.js";
 
@@ -54,6 +54,26 @@ export class PromptDrawRepository {
         });
         if (existing !== null && createHash("sha256").update(JSON.stringify(existing)).digest("hex") === id) return;
         await writeDiskJson(file, value);
+    }
+
+    async readAudit(boardId: string): Promise<PromptDrawAuditEntry[]> {
+        if (!boardIdSchema.test(boardId)) throw new PromptDrawError("PROMPT_DRAW_INVALID_CONFIG", 400);
+        const value = await readDiskJson<unknown>(path.join(await this.privateDirectory("boards", boardId), "audit.json"));
+        if (value === null) return [];
+        const parsed = promptDrawAuditSchema.array().safeParse(value);
+        if (!parsed.success) throw new PromptDrawError("PROMPT_DRAW_UNAVAILABLE", 503);
+        return parsed.data.slice(-100).reverse();
+    }
+
+    appendAudit(boardId: string, entry: PromptDrawAuditEntry) {
+        const operation = this.queue.then(async () => {
+            if (!boardIdSchema.test(boardId)) throw new PromptDrawError("PROMPT_DRAW_INVALID_CONFIG", 400);
+            const file = path.join(await this.privateDirectory("boards", boardId), "audit.json");
+            const current = await this.readAudit(boardId);
+            await writeDiskJson(file, [...current.reverse(), entry].slice(-100));
+        });
+        this.queue = operation.catch(() => undefined);
+        return operation;
     }
 
     commit(boardId: string, expectedRevision: string, initial: PromptDrawCatalog,

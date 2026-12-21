@@ -27,6 +27,15 @@ export const promptDrawCatalogSchema = z.object({
     config: promptDrawConfigSchema,
     versions: z.array(promptDrawVersionSchema).nonempty(),
 }).strict();
+export const promptDrawAuditSchema = z.object({
+    id: z.string().uuid(),
+    actorId: z.number().int().positive(),
+    action: z.enum(["configure", "import", "activate", "rollback"]),
+    beforeRevision: z.string().uuid(),
+    afterRevision: z.string().uuid(),
+    versionId: promptDrawVersionIdSchema.optional(),
+    createdAt: z.string().datetime(),
+}).strict();
 export const promptDrawImportSchema = z.object({
     revision: z.string().uuid(),
     pack: z.unknown().refine(value => value !== undefined, "请选择词库 JSON"),
@@ -35,6 +44,7 @@ export const promptDrawImportSchema = z.object({
 export type PromptDrawConfig = z.infer<typeof promptDrawConfigSchema>;
 export type PromptDrawVersion = z.infer<typeof promptDrawVersionSchema>;
 export type PromptDrawCatalog = z.infer<typeof promptDrawCatalogSchema>;
+export type PromptDrawAuditEntry = z.infer<typeof promptDrawAuditSchema>;
 export type PromptDrawSummary = Pick<PromptDrawConfig, "revision" | "enabled" | "maxRisk"> & { unavailable?: true };
 export type PromptDrawPack = { config: PromptDrawConfig; version: PromptDrawVersion; pack: PromptPack };
 

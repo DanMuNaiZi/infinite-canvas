@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Dice5, LockKeyhole, RotateCcw, UnlockKeyhole } from "lucide-react";
+import { CheckCheck, Dice5, LockKeyhole, RotateCcw, UnlockKeyhole } from "lucide-react";
 import { nanoid } from "nanoid";
 import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { Input } from "@infinite-canvas/plugin-sdk/ui/input";
@@ -9,8 +9,10 @@ import {
     promptDrawFilters,
     promptSlotCandidates,
     promptSlots,
+    composeKeywords,
     type PromptDrawOptions,
     type PromptPack,
+    type PromptSlotState,
 } from "@infinite-canvas/shared/prompt-draw";
 import { CanvasDialog } from "./canvas-dialog";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
@@ -66,13 +68,16 @@ function PromptDrawComposer({ pack, maxRisk, canEdit, onReplace, onAppend, onIns
     const [options, setOptions] = useState<PromptDrawOptions>({
         view: "fast",
         seed: "1",
-        maxRisk: Math.min(2, maxRisk),
+        maxRisk: Math.min(4, maxRisk),
+        slotStates: Object.fromEntries(promptSlots(pack).map(slot => [slot.id, "none"])),
     });
     const [selected, setSelected] = useState<Record<string, string[]>>({});
     const [locked, setLocked] = useState<string[]>([]);
     const [result, setResult] = useState<ReturnType<typeof drawPrompt>>();
     const [manualSlot, setManualSlot] = useState<string>();
     const [keyword, setKeyword] = useState("");
+    const [keywordQuery, setKeywordQuery] = useState("");
+    const [seedHistory, setSeedHistory] = useState<string[]>([]);
     const [error, setError] = useState("");
     const [notice, setNotice] = useState("");
     const [inserting, setInserting] = useState(false);
@@ -107,6 +112,7 @@ function PromptDrawComposer({ pack, maxRisk, canEdit, onReplace, onAppend, onIns
             setSelected(retained);
             setLocked(locks);
             setResult(next);
+            setSeedHistory(current => [next.seed, ...current.filter(seed => seed !== next.seed)].slice(0, 12));
             setError("");
             setNotice(adjusted.length ? `${adjusted.map((slot) => slot.name).join("、")}已按筛选及联动规则重新匹配。` : "");
         } catch (failure) {
@@ -116,6 +122,48 @@ function PromptDrawComposer({ pack, maxRisk, canEdit, onReplace, onAppend, onIns
     const changeFilter = (patch: Partial<PromptDrawOptions>) => {
         const next = { ...options, ...patch };
         draw(next);
+    };
+    const setSlotState = (slotId: string, state: PromptSlotState) => {
+        const slotStates = { ...(options.slotStates ?? {}), [slotId]: state };
+        if (state === "none" || state === "random") {
+            const nextSelected = { ...selected };
+            delete nextSelected[slotId];
+            setSelected(nextSelected);
+            draw({ ...options, slotStates }, nextSelected, state === "none" ? locked.filter(id => id !== slotId) : locked);
+            return;
+        }
+        draw({ ...options, slotStates });
+    };
+    const setViewSlotsState = (state: PromptSlotState) => {
+        const slotStates = { ...(options.slotStates ?? {}) };
+        const visibleSlots = pack.taxonomy.views[options.view];
+        const nextSelected = { ...selected };
+        for (const slotId of visibleSlots) {
+            slotStates[slotId] = state;
+            if (state === "none" || state === "random") delete nextSelected[slotId];
+        }
+        setSelected(nextSelected);
+        draw(
+            { ...options, slotStates },
+            nextSelected,
+            state === "none" ? locked.filter(slotId => !visibleSlots.includes(slotId)) : locked,
+        );
+    };
+    const compose = () => {
+        const query = keywordQuery.trim();
+        if (!query) {
+            setError("请输入要组合的关键词。");
+            return;
+        }
+        const composed = composeKeywords(pack, query);
+        if (!composed.totalSlots) {
+            setError("没有找到匹配的卡片，请换一组关键词。");
+            return;
+        }
+        const nextSelected = { ...selected };
+        for (const slotId of Object.keys(composed.slots)) delete nextSelected[slotId];
+        draw({ ...options, slotStates: { ...(options.slotStates ?? {}), ...composed.slots } }, nextSelected);
+        setNotice(`已将 ${composed.totalCards} 张匹配卡片组合到 ${composed.totalSlots} 个槽位。`);
     };
     const toggleManualCard = (id: string) => {
         if (!manualSlot) return;
@@ -135,7 +183,7 @@ function PromptDrawComposer({ pack, maxRisk, canEdit, onReplace, onAppend, onIns
         }
         const nextSelected = { ...selected, [manualSlot]: next };
         const nextLocked = locked.includes(manualSlot) ? locked : [...locked, manualSlot];
-        draw({ ...options, rerollSlot: manualSlot }, nextSelected, nextLocked);
+        draw({ ...options, rerollSlot: manualSlot, slotStates: { ...(options.slotStates ?? {}), [manualSlot]: next } }, nextSelected, nextLocked);
     };
     const insert = async () => {
         if (!canEdit || !hasSelection || !result?.prompt || !onInsert) return;
@@ -162,6 +210,28 @@ function PromptDrawComposer({ pack, maxRisk, canEdit, onReplace, onAppend, onIns
             </div>
             <Button variant="ghost" onClick={() => draw()} title="按当前种子重新组合">按种子组合</Button>
             <Button variant="ghost" onClick={() => draw({ ...options, seed: nanoid() })}><Dice5 className="size-4" />抽取组合</Button>
+            {slots.some(slot => slot.id === "classic-preset") && <Button variant="ghost" onClick={() => {
+                setManualSlot("classic-preset");
+                setKeyword("");
+                setSlotState("classic-preset", []);
+            }}>经典预设</Button>}
+        </div>
+        <div className="flex flex-wrap items-end gap-3 border-y py-3" style={{ borderColor: theme.toolbar.border }}>
+            <div className="min-w-48 flex-1 space-y-1">
+                <label htmlFor="prompt-draw-keywords" className="text-xs opacity-60">关键词组合</label>
+                <Input id="prompt-draw-keywords" placeholder="输入关键词，用空格或逗号分隔" value={keywordQuery} onChange={event => setKeywordQuery(event.target.value)} />
+            </div>
+            <Button variant="ghost" onClick={compose}><CheckCheck className="size-4" />组合关键词</Button>
+            <div className="flex items-center gap-1">
+                <Button variant="ghost" size="sm" onClick={() => setViewSlotsState("random")}>全部启用</Button>
+                <Button variant="ghost" size="sm" onClick={() => setViewSlotsState("none")}>全部停用</Button>
+            </div>
+            {seedHistory.length > 1 && <Select value={options.seed} onValueChange={seed => draw({ ...options, seed })}>
+                <SelectTrigger className="w-40" aria-label="种子历史"><SelectValue placeholder="种子历史" /></SelectTrigger>
+                <SelectContent style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}>
+                    {seedHistory.map(seed => <SelectItem key={seed} value={seed}>{seed}</SelectItem>)}
+                </SelectContent>
+            </Select>}
         </div>
         <div className="grid min-h-0 flex-1 grid-rows-2 gap-5 md:grid-cols-[minmax(0,3fr)_minmax(240px,2fr)] md:grid-rows-1">
             <section aria-label="提示词槽位" className="thin-scrollbar min-h-0 overflow-y-auto pr-1">
@@ -175,16 +245,32 @@ function PromptDrawComposer({ pack, maxRisk, canEdit, onReplace, onAppend, onIns
                         <div className="space-y-1">{group.slots.map((slot) => {
                         const isLocked = locked.includes(slot.id);
                         const isSkipped = result?.skipped.includes(slot.id);
+                        const slotState = options.slotStates?.[slot.id] ?? "none";
                         const picked = (selected[slot.id] ?? []).map((id) => cards.get(id)).filter((card) => card !== undefined);
                         return <div key={slot.id} className="rounded-md px-2 py-2 hover:bg-muted">
                             <div className="flex items-center gap-1">
                                 <span className="min-w-0 flex-1 text-xs font-medium opacity-60">{slot.name}</span>
+                                <Select value={Array.isArray(slotState) || (slotState && typeof slotState === "object") ? "manual" : slotState} onValueChange={value => {
+                                    if (value === "none" || value === "random") setSlotState(slot.id, value);
+                                    else {
+                                        setManualSlot(slot.id);
+                                        setKeyword("");
+                                        setSlotState(slot.id, Array.isArray(slotState) ? slotState : []);
+                                    }
+                                }}>
+                                    <SelectTrigger className="h-7 w-20 text-[11px]" aria-label={`${slot.name}抽取方式`}><SelectValue /></SelectTrigger>
+                                    <SelectContent style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}>
+                                        <SelectItem value="none">无</SelectItem>
+                                        <SelectItem value="random">随机</SelectItem>
+                                        <SelectItem value="manual">手动</SelectItem>
+                                    </SelectContent>
+                                </Select>
                                 <Button variant="ghost" size="icon-sm" disabled={isSkipped} aria-label={`${isLocked ? "解锁" : "锁定"}${slot.name}`} aria-pressed={isLocked} onClick={() => setLocked((current) => isLocked ? current.filter((id) => id !== slot.id) : [...current, slot.id])}>
                                     {isLocked ? <LockKeyhole className="size-3.5" /> : <UnlockKeyhole className="size-3.5 opacity-50" />}
                                 </Button>
                                 <Button variant="ghost" size="icon-sm" disabled={isLocked || isSkipped} aria-label={`重抽${slot.name}`} onClick={() => draw({ ...options, seed: nanoid(), rerollSlot: slot.id })}><RotateCcw className="size-3.5" /></Button>
                             </div>
-                            <button type="button" disabled={isSkipped} className="mt-1 w-full rounded px-1 py-1 text-left text-sm enabled:hover:bg-muted" onClick={() => { setManualSlot(slot.id); setKeyword(""); }}>
+                            <button type="button" disabled={isSkipped} className="mt-1 w-full rounded px-1 py-1 text-left text-sm enabled:hover:bg-muted" onClick={() => { setManualSlot(slot.id); setKeyword(""); setSlotState(slot.id, Array.isArray(slotState) ? slotState : []); }}>
                                 {isSkipped ? <span className="opacity-40">当前景别或服装搭配下留空</span> : picked.length ? picked.map((card) => card.zh).join("、") : <span className="opacity-40">点击手动选择</span>}
                             </button>
                         </div>;
