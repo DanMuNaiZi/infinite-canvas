@@ -2,7 +2,9 @@ name: Publish hosted account canvas
 
 on:
   push:
-    branches: [codex/canvas-parallel-3001]
+    branches:
+      - codex/canvas-parallel-3001
+      - codex/canvas-sync-upstream-20261221
   workflow_dispatch:
 
 permissions:

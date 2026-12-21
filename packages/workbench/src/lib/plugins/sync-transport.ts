@@ -24,7 +24,8 @@ function connectionOperation(config: SyncConnectionConfig, scope: PluginScope) {
     const url = URL.canParse(config.url) ? new URL(config.url) : null;
     const directory = Object.freeze(config.directory.split("/").filter(Boolean));
     if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash || directory.some(blockedPath)) throw new PluginError("PLUGIN_INVALID");
-    const base = url.href.replace(/\/+$/, "");
+    const parsedUrl = url;
+    const base = parsedUrl.href.replace(/\/+$/, "");
     const common = { url: config.url, directory, values: Object.freeze({ ...config.values }), signal: scope.signal };
     async function send(path: readonly string[], init: RequestInit, probe: boolean) {
         scope.assertActive();
@@ -34,7 +35,7 @@ function connectionOperation(config: SyncConnectionConfig, scope: PluginScope) {
         if (path.some(blockedPath) || (probe ? !ancestor || !probeMethods.has(method) : !inside && !(ancestor && ["MKCOL", "PROPFIND"].includes(method)))) throw new PluginError("PLUGIN_INVALID");
         const target = base + "/" + path.map(encodeURIComponent).join("/");
         const mapped = network.url(target, "sync");
-        if (network.kind === "server" && mapped === target && typeof location !== "undefined" && url.origin === location.origin) throw new PluginError("PLUGIN_INVALID");
+        if (network.kind === "server" && mapped === target && typeof location !== "undefined" && parsedUrl.origin === location.origin) throw new PluginError("PLUGIN_INVALID");
         const signal = init.signal ? AbortSignal.any([scope.signal, init.signal]) : scope.signal;
         signal.throwIfAborted();
         const headers = new Headers(init.headers);

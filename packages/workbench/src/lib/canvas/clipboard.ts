@@ -2,7 +2,7 @@ import { commitHostTransaction } from "@workbench/lib/canvas/host-transaction";
 import { nanoid } from "nanoid";
 import type { CanvasClipboardFragment, CommandContext } from "@infinite-canvas/plugin-sdk";
 import { nodeOpenPanel } from "@infinite-canvas/plugin-sdk/builtin";
-import { CanvasNodeType, type Position } from "@infinite-canvas/shared/canvas/schema/canvas";
+import { CanvasNodeType, type CanvasNodeMetadata, type Position } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { formatConfigReference, parseComposerTokens } from "@infinite-canvas/shared/canvas/config-references";
 import { PluginError } from "@infinite-canvas/shared/plugins";
 import { executeCommand } from "@workbench/lib/plugins/commands";
@@ -50,13 +50,13 @@ export function registerCanvasClipboard(session: CanvasSession, onAvailable?: (a
         const ids = new Map(fragment.nodes.map((node) => [node.id, nanoid()]));
         const nodes = fragment.nodes.map((source) => {
             const node = cloneNodeForCopy(source);
-            let metadata = node.metadata;
+            let metadata: CanvasNodeMetadata | undefined = node.metadata;
             if (metadata?.groupId !== undefined) metadata = { ...metadata, groupId: ids.get(metadata.groupId) };
             if (metadata && ["text", "image", "video", "audio"].includes(node.type)) {
                 for (const field of ["composerContent", "prompt"] as const) {
-                    const value = metadata[field];
+                    const value: string | undefined = metadata[field];
                     if (value === undefined) continue;
-                    const content = parseComposerTokens(value).map((token) => {
+                    const content: string = parseComposerTokens(value).map((token) => {
                         const id = token.type === "reference" ? ids.get(token.nodeId) : undefined;
                         return id === undefined ? token.value : formatConfigReference(id);
                     }).join("");

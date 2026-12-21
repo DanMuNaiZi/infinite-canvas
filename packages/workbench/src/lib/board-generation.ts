@@ -140,8 +140,9 @@ export async function requestBoardImage(board: string, input: RequestInfo | URL,
             signal.throwIfAborted();
             const requoted = headers.has("X-Canvas-Payment-Confirmation");
             const automatic = preference?.mode === "automatic" && !requoted;
-            const approved = !requoted && batch?.approved?.source === quote.source &&
-                quote.max_quota <= batch.approved.maxQuota ? batch.approved : undefined;
+            const approvedBatch = batch?.approved;
+            const approved = !requoted && approvedBatch !== undefined && approvedBatch.source === quote.source &&
+                quote.max_quota <= approvedBatch.maxQuota ? approvedBatch : undefined;
             const imageCount = batch && !batch.approved && !requoted &&
                 Number.isSafeInteger(quote.max_quota * batch.targets.size) ? batch.targets.size : 1;
             const choice = batch?.cancelled ? "cancel" : automatic ? "once" : approved?.choice ?? await approveQuote({
