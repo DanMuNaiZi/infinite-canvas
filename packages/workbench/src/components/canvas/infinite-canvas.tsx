@@ -20,27 +20,29 @@ type InfiniteCanvasProps = {
 
 const navigationBoundary = "[data-canvas-no-zoom],[role='dialog'],[role='alertdialog'],[role='menu'],[role='listbox']";
 
+type Point = { x: number; y: number };
+
+function gesture(points: Map<number, Point>) {
+    const [a, b = a] = points.values();
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, distance: Math.hypot(a.x - b.x, a.y - b.y) };
+}
+
 export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = "lines", onViewportChange, onCanvasMouseDown, onCanvasDeselect, onCanvasDoubleClick, onContextMenu, onDrop, children }: InfiniteCanvasProps) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    const panState = useRef({
-        isPanning: false,
-        startX: 0,
-        startY: 0,
-        initialX: 0,
-        initialY: 0,
-        hasMoved: false,
-        startedOnBackground: false,
-    });
-    const scaleRef = useRef(viewport.k);
+    const pointers = useRef(new Map<number, Point>());
+    const panState = useRef<{
+        start: ReturnType<typeof gesture>;
+        initial: ViewportTransform;
+        latest: ViewportTransform;
+        rect: DOMRect;
+        touch: boolean;
+        deselectOnTap: boolean;
+    } | null>(null);
     const frameRef = useRef<number | null>(null);
     const nextViewportRef = useRef<ViewportTransform | null>(null);
     const [isSpacePressed, setIsSpacePressed] = useState(false);
     const [isControlPressed, setIsControlPressed] = useState(false);
     const [isPanning, setIsPanning] = useState(false);
-
-    useEffect(() => {
-        scaleRef.current = viewport.k;
-    }, [viewport.k]);
 
     useEffect(
         () => () => {
@@ -76,7 +78,8 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             canvasSpaceHeld = false;
             setIsSpacePressed(false);
             setIsControlPressed(false);
-            panState.current.isPanning = false;
+            pointers.current.clear();
+            panState.current = null;
             setIsPanning(false);
             document.body.style.cursor = "";
         };
@@ -123,17 +126,24 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
         const activeTool = temporaryTool ? (tool === "select" ? "pan" : "select") : tool;
         const shouldPan = event.button === 1 || (event.button === 0 && activeTool === "pan" && isBackgroundClick);
 
+        const points = pointers.current;
+        const touch = event.pointerType === "touch";
+        if (points.size && (!touch || !panState.current?.touch || points.size >= 2 || !shouldPan)) return;
+        if (!points.size && touch && !event.isPrimary) return;
+
         if (shouldPan) {
             event.preventDefault();
             event.currentTarget.setPointerCapture(event.pointerId);
+            points.set(event.pointerId, { x: event.clientX, y: event.clientY });
+            // Re-anchor on finger count changes, including moves queued for the next frame.
+            const initial = panState.current?.latest ?? nextViewportRef.current ?? viewport;
             panState.current = {
-                isPanning: true,
-                startX: event.clientX,
-                startY: event.clientY,
-                initialX: viewport.x,
-                initialY: viewport.y,
-                hasMoved: false,
-                startedOnBackground: isBackgroundClick,
+                start: gesture(points),
+                initial,
+                latest: initial,
+                rect: event.currentTarget.getBoundingClientRect(),
+                touch,
+                deselectOnTap: points.size === 1 && isBackgroundClick,
             };
             setIsPanning(true);
             document.body.style.cursor = "grabbing";
@@ -155,33 +165,45 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
 
     useEffect(() => {
         const handlePointerMove = (event: PointerEvent) => {
-            if (!panState.current.isPanning) return;
+            const pan = panState.current;
+            const points = pointers.current;
+            if (!pan || !points.has(event.pointerId)) return;
+            points.set(event.pointerId, { x: event.clientX, y: event.clientY });
+            const { start, initial, rect } = pan;
+            const current = gesture(points);
+            const dx = current.x - start.x;
+            const dy = current.y - start.y;
+            if (Math.abs(dx) > 3 || Math.abs(dy) > 3) pan.deselectOnTap = false;
 
-            const dx = event.clientX - panState.current.startX;
-            const dy = event.clientY - panState.current.startY;
-            if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-                panState.current.hasMoved = true;
-            }
-
+            // Keep the world point under the initial midpoint beneath the moving midpoint.
+            const k = start.distance ? Math.min(5, Math.max(0.05, initial.k * current.distance / start.distance)) : initial.k;
+            const ratio = k / initial.k;
             nextViewportRef.current = {
-                x: panState.current.initialX + dx,
-                y: panState.current.initialY + dy,
-                k: scaleRef.current,
+                x: initial.x + dx + (start.x - rect.left - initial.x) * (1 - ratio),
+                y: initial.y + dy + (start.y - rect.top - initial.y) * (1 - ratio),
+                k,
             };
+            pan.latest = nextViewportRef.current;
             if (frameRef.current) return;
             frameRef.current = requestAnimationFrame(() => {
                 frameRef.current = null;
-                if (nextViewportRef.current) onViewportChange(nextViewportRef.current);
+                const next = nextViewportRef.current;
+                nextViewportRef.current = null;
+                if (next) onViewportChange(next);
             });
         };
 
-        const handlePointerUp = () => {
-            if (!panState.current.isPanning) return;
-
-            if (!panState.current.hasMoved && panState.current.startedOnBackground) {
-                onCanvasDeselect?.();
+        const handlePointerUp = (event: PointerEvent) => {
+            const pan = panState.current;
+            const points = pointers.current;
+            if (!pan || !points.delete(event.pointerId)) return;
+            if (points.size) {
+                pan.start = gesture(points);
+                pan.initial = pan.latest;
+                return;
             }
-            panState.current.isPanning = false;
+            if (event.type === "pointerup" && pan.deselectOnTap) onCanvasDeselect?.();
+            panState.current = null;
             setIsPanning(false);
             document.body.style.cursor = "";
         };
@@ -189,10 +211,12 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
         window.addEventListener("pointermove", handlePointerMove);
         window.addEventListener("pointerup", handlePointerUp);
         window.addEventListener("pointercancel", handlePointerUp);
+        window.addEventListener("lostpointercapture", handlePointerUp);
         return () => {
             window.removeEventListener("pointermove", handlePointerMove);
             window.removeEventListener("pointerup", handlePointerUp);
             window.removeEventListener("pointercancel", handlePointerUp);
+            window.removeEventListener("lostpointercapture", handlePointerUp);
             document.body.style.cursor = "";
         };
     }, [onCanvasDeselect, onViewportChange]);
@@ -227,6 +251,8 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             onDragOver={(event) => event.preventDefault()}
             onDrop={onDrop}
         >
+            {/* Only the background owns touch gestures. Node editors retain native scrolling. */}
+            <div className="absolute inset-0 touch-none" aria-hidden="true" />
             <CanvasGrid viewport={viewport} mode={backgroundMode} />
             <div
                 className="absolute origin-top-left"
