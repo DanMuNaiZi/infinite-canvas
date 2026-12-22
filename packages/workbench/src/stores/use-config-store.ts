@@ -364,9 +364,10 @@ export async function configureHostedModels(signal: AbortSignal) {
         return savedByName.get(name) ?? detectChannelModel(name);
     });
     const keepOtherCapabilities = board ? group.models.filter((model) => model.capability !== "image" && !allowed.has(model.name)) : [];
-    const saved = await channels.save([{ ...current, groups: [{ ...group, models: [...models, ...keepOtherCapabilities] }] }]);
+    const configuredModels = [...models, ...keepOtherCapabilities];
+    const saved = await channels.save([{ ...current, groups: [{ ...group, models: configuredModels }] }]);
     useConfigStore.setState((state) => ({ config: withChannels(state.config, saved) }));
-    return models.length;
+    return configuredModels.length;
 }
 
 function withChannels(config: AiConfig, channels: ModelChannel[]): AiConfig {
