@@ -13,7 +13,7 @@ import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { isHostedCanvas } from "@workbench/lib/hosted-session";
 import { hostedBoardScope } from "@workbench/lib/shared-boards";
 import { preferenceStorage } from "@workbench/services/storage/persist";
-import { canonicalHostedChannels } from "@workbench/services/channels/hosted";
+import { canonicalHostedChannels, listHostedModelCatalog } from "@workbench/services/channels/hosted";
 import { listCallScripts } from "./use-call-script-store";
 import type { ModelChannel, ModelGroup, ChannelModel } from "@infinite-canvas/shared/channels";
 import type { CallScript, ModelCapability } from "@infinite-canvas/shared/models";
@@ -347,7 +347,8 @@ export async function configureHostedModels(signal: AbortSignal) {
     const board = hostedBoardScope();
     const refresh = ++hostedModelRefresh;
     const [channel] = canonicalHostedChannels(useConfigStore.getState().config.channels);
-    const names = await channels.listModels(channel, channel.groups[0], "openai", signal);
+    const catalog = board ? await listHostedModelCatalog(board, signal) : undefined;
+    const names = catalog?.names ?? await channels.listModels(channel, channel.groups[0], "openai", signal);
     if (channelWrites.saving) await channelWrites.flush();
     signal.throwIfAborted();
     if (board && refresh !== hostedModelRefresh) return names.length;
@@ -356,9 +357,12 @@ export async function configureHostedModels(signal: AbortSignal) {
     const group = current.groups[0];
     const savedByName = new Map(group.models.map((model) => [model.name, model]));
     const allowed = new Set(names);
-    const models = Array.from(allowed, (name): ChannelModel => board
-        ? { name, capability: "image", scriptId: "openai-image" }
-        : savedByName.get(name) ?? detectChannelModel(name));
+    const models = Array.from(allowed, (name): ChannelModel => {
+        if (!board) return savedByName.get(name) ?? detectChannelModel(name);
+        const capability = catalog?.capabilities.get(name);
+        if (capability) return { name, capability, scriptId: defaultCallScriptId(name, capability) };
+        return savedByName.get(name) ?? detectChannelModel(name);
+    });
     const keepOtherCapabilities = board ? group.models.filter((model) => model.capability !== "image" && !allowed.has(model.name)) : [];
     const saved = await channels.save([{ ...current, groups: [{ ...group, models: [...models, ...keepOtherCapabilities] }] }]);
     useConfigStore.setState((state) => ({ config: withChannels(state.config, saved) }));

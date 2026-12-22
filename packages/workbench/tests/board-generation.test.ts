@@ -3,7 +3,7 @@ import { test, type TestContext } from "node:test";
 import { createBoardImageBatch, getBoardPaymentPrompt, requestBoardImage, subscribeBoardPaymentQuotes, type BoardImageBatch, type BoardPaymentPrompt } from "../src/lib/board-generation";
 import { beginHostedSession } from "../src/lib/hosted-session";
 import { setHostedBoardScope } from "../src/lib/shared-boards";
-import { canonicalHostedChannels, createHostedChannels } from "../src/services/channels/hosted";
+import { canonicalHostedChannels, createHostedChannels, listHostedModelCatalog } from "../src/services/channels/hosted";
 
 const origin = "https://canvas.example";
 const dashboard = "https://dashboard.example";
@@ -11,7 +11,12 @@ const board = "board-a";
 type ModelCall = { headers: Headers; body: Blob };
 type Preference = { mode: "first" | "remind" | "automatic"; revision: string | null };
 
-async function fixture(t: TestContext, generate: (call: ModelCall) => Response | Promise<Response>, preference: Preference = { mode: "first", revision: null }) {
+async function fixture(
+    t: TestContext,
+    generate: (call: ModelCall) => Response | Promise<Response>,
+    preference: Preference = { mode: "first", revision: null },
+    modelResponse?: (path: string) => Response | undefined,
+) {
     const iframe = new EventTarget();
     const parent = {
         postMessage(message: { nonce: string }) {
@@ -52,6 +57,8 @@ async function fixture(t: TestContext, generate: (call: ModelCall) => Response |
 
         if (target.pathname.endsWith("/v1/models")) {
             modelPaths.push(target.pathname);
+            const customResponse = modelResponse?.(target.pathname);
+            if (customResponse) return customResponse;
             return Response.json({ object: "list", data: [{ id: target.pathname === "/v1/models" ? "private-image" : "shared-image" }] });
         }
         assert.match(target.pathname, /^\/api\/canvas\/boards\/board-a\/v1\/images\/(generations|edits)$/);
@@ -66,6 +73,41 @@ async function fixture(t: TestContext, generate: (call: ModelCall) => Response |
     setHostedBoardScope(board, "7");
     return { calls, preferenceWrites, modelPaths, hosted };
 }
+
+test("共享画板一键配置合并普通模型与安全图片模型", async (t) => {
+    await fixture(t, () => success(), { mode: "first", revision: null }, (path) => path === "/v1/models"
+        ? Response.json({ data: [
+            { id: "private-text", supported_endpoint_types: ["openai"] },
+            { id: "private-video", supported_endpoint_types: ["openai-video"] },
+        ] })
+        : Response.json({ data: [{ id: "shared-image" }] }));
+
+    const catalog = await listHostedModelCatalog(board);
+    assert.deepEqual(catalog.names, ["private-text", "private-video", "shared-image"]);
+    assert.equal(catalog.capabilities.get("private-text"), "text");
+    assert.equal(catalog.capabilities.get("private-video"), "video");
+    assert.equal(catalog.capabilities.get("shared-image"), "image");
+});
+
+test("共享画板一键配置允许任一模型接口暂时失败", async (t) => {
+    await t.test("普通模型接口失败时保留安全图片模型", async (t) => {
+        await fixture(t, () => success(), { mode: "first", revision: null }, (path) => path === "/v1/models"
+            ? new Response(null, { status: 401 })
+            : Response.json({ data: [{ id: "shared-image" }] }));
+        const catalog = await listHostedModelCatalog(board);
+        assert.deepEqual(catalog.names, ["shared-image"]);
+        assert.equal(catalog.capabilities.get("shared-image"), "image");
+    });
+
+    await t.test("安全图片接口失败时保留普通模型", async (t) => {
+        await fixture(t, () => success(), { mode: "first", revision: null }, (path) => path === "/v1/models"
+            ? Response.json({ data: [{ id: "private-text", supported_endpoint_types: ["openai"] }] })
+            : new Response(null, { status: 503 }));
+        const catalog = await listHostedModelCatalog(board);
+        assert.deepEqual(catalog.names, ["private-text"]);
+        assert.equal(catalog.capabilities.get("private-text"), "text");
+    });
+});
 
 function quote(call: ModelCall, values: { source?: "wallet" | "subscription"; max_quota?: number; confirmation?: string } = {}) {
     return Response.json({ error: {
