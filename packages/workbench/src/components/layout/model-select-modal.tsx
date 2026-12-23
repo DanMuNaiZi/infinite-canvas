@@ -6,20 +6,38 @@ import { Dialog } from "radix-ui";
 import { useRef, useState } from "react";
 
 import { ModelIcon } from "@workbench/components/model-icon";
+import { modelCapabilityLabels } from "@workbench/constant/labels";
+import type { HostedModelCatalogItem } from "@workbench/services/channels/hosted";
 import styles from "./app-config-modal.module.css";
 
-export type FetchedModelList = { models: string[]; trigger: HTMLButtonElement; signal: AbortSignal };
+export type FetchedModelList = {
+    models: string[];
+    trigger: HTMLButtonElement;
+    signal: AbortSignal;
+    catalog?: HostedModelCatalogItem[];
+};
 
-export function ModelSelectModal({ group, models, trigger, signal, onConfirm, onClose }: FetchedModelList & { group: ModelGroup; onConfirm: (names: string[]) => void; onClose: () => void }) {
+const availabilityReasons: Record<string, string> = {
+    missing_plugin_price: "未配置任务插件价格",
+    missing_plugin: "未绑定任务插件",
+    missing_task_plugin_channel: "没有可用的任务插件渠道",
+    missing_channel: "没有可用渠道",
+    missing_model_price: "未配置模型价格",
+    missing_price: "未配置模型价格",
+};
+const capabilityOrder = ["image", "video", "text", "audio"] as const;
+
+export function ModelSelectModal({ group, models, catalog, trigger, signal, onConfirm, onClose }: FetchedModelList & { group: ModelGroup; onConfirm: (names: string[]) => void; onClose: () => void }) {
     const dismissed = useRef(false);
     const searchInput = useRef<HTMLInputElement>(null);
     const container = trigger.closest<HTMLElement>('[role="dialog"]');
-    const [selected, setSelected] = useState(() => new Set<string>());
+    const [selected, setSelected] = useState(() => new Set((catalog ?? []).filter((item) => item.available && !group.models.some((model) => model.name === item.id)).map((item) => item.id)));
     const [search, setSearch] = useState("");
     const existing = new Set(group.models.map((model) => model.name));
-    const visible = models.filter((name) => name.toLowerCase().includes(search.toLowerCase()));
-    const selectable = visible.filter((name) => !existing.has(name));
-    const selectedCount = selectable.filter((name) => selected.has(name)).length;
+    const entries: HostedModelCatalogItem[] = catalog ?? models.map((name) => ({ id: name, capability: "text" as const, endpointTypes: [], available: true, priceConfigured: true }));
+    const visible = entries.filter((item) => item.id.toLowerCase().includes(search.toLowerCase()));
+    const selectable = visible.filter((item) => !existing.has(item.id) && item.available);
+    const selectedCount = selectable.filter((item) => selected.has(item.id)).length;
 
     const dismiss = () => {
         dismissed.current = true;
@@ -37,7 +55,7 @@ export function ModelSelectModal({ group, models, trigger, signal, onConfirm, on
     const selectVisible = (checked: boolean) => {
         setSelected((current) => {
             const next = new Set(current);
-            selectable.forEach((name) => checked ? next.add(name) : next.delete(name));
+            selectable.forEach((item) => checked ? next.add(item.id) : next.delete(item.id));
             return next;
         });
     };
@@ -64,27 +82,36 @@ export function ModelSelectModal({ group, models, trigger, signal, onConfirm, on
                                 <button type="button" className={search ? undefined : "invisible"} aria-label="清空搜索" onClick={() => { setSearch(""); searchInput.current?.focus(); }}><CircleX aria-hidden className="size-3" /></button>
                             </div>
                             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
-                                <span className="text-xs text-(--channel-secondary)">共 {models.length} 个模型 · 待添加 {selected.size} 个</span>
+                                <span className="text-xs text-(--channel-secondary)">共 {entries.length} 个模型 · 待添加 {selected.size} 个</span>
                                 <div className="flex gap-2">
                                     <Button type="button" variant="ghost" size="xs" disabled={!selectable.length} onClick={() => selectVisible(true)}>全选当前列表</Button>
                                     <Button type="button" variant="ghost" size="xs" disabled={!selectedCount} onClick={() => selectVisible(false)}>取消当前列表</Button>
                                 </div>
                             </div>
                             <div className="min-h-0 overflow-y-auto overscroll-contain">
-                                {visible.length ? <div className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
-                                    {visible.map((name) => <label key={name} className="flex min-h-6 min-w-0 cursor-pointer items-start gap-2 pr-2 has-disabled:cursor-not-allowed">
-                                        <input type="checkbox" className="workbench-checkbox size-4 shrink-0 self-center" checked={existing.has(name) || selected.has(name)} disabled={existing.has(name)} onChange={(event) => toggle(name, event.target.checked)} />
-                                        <span className="flex min-w-0 items-start gap-2"><ModelIcon model={name} className="mt-0.5" />
-                                            <span className="min-w-0 [overflow-wrap:anywhere]">{name}{existing.has(name) && <span className="ml-2 text-xs text-(--channel-tertiary)">已添加</span>}</span>
+                                {visible.length ? <div className="grid grid-cols-1 gap-4">
+                                    {capabilityOrder.filter((capability) => visible.some((item) => item.capability === capability)).map((capability) => <section key={capability} className="grid gap-2">
+                                        <h3 className="text-xs font-semibold text-(--channel-secondary)">{modelCapabilityLabels[capability] ?? capability}</h3>
+                                        <div className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
+                                        {visible.filter((item) => item.capability === capability).map((item) => <label key={item.id} className="flex min-h-6 min-w-0 cursor-pointer items-start gap-2 pr-2 has-disabled:cursor-not-allowed">
+                                        <input type="checkbox" className="workbench-checkbox size-4 shrink-0 self-center" checked={existing.has(item.id) || selected.has(item.id)} disabled={existing.has(item.id) || !item.available} onChange={(event) => toggle(item.id, event.target.checked)} />
+                                        <span className="flex min-w-0 items-start gap-2"><ModelIcon model={item.id} className="mt-0.5" />
+                                            <span className="min-w-0 [overflow-wrap:anywhere]">{item.id}{existing.has(item.id) && <span className="ml-2 text-xs text-(--channel-tertiary)">已添加</span>}
+                                                {item.pluginKey ? <span className="ml-2 text-xs text-(--channel-secondary)">插件：{item.pluginName || item.pluginKey}</span> : null}
+                                                {!item.available ? <span className="ml-2 text-xs text-(--channel-warning)">{availabilityReasons[item.unavailableReason ?? ""] ?? item.unavailableReason ?? "暂不可用"}</span> : null}
+                                                {item.pluginKey === "muse" ? <span className="ml-2 text-xs text-(--channel-secondary)">720p · 4–30 秒</span> : null}
+                                            </span>
                                         </span>
                                     </label>)}
+                                        </div>
+                                    </section>)}
                                 </div> : <div className="py-8 text-center text-sm text-(--channel-secondary)">没有匹配的模型，请调整搜索词。</div>}
                             </div>
                         </div>
                         <footer className="mt-3 flex flex-wrap justify-end gap-2">
                             <Dialog.Close asChild><Button type="button" variant="outline" aria-label="取消">取 消</Button></Dialog.Close>
                             <Button type="button" disabled={!selected.size} onClick={() => {
-                                if (!signal.aborted) onConfirm(models.filter((name) => selected.has(name)));
+                                if (!signal.aborted) onConfirm(entries.filter((item) => selected.has(item.id)).map((item) => item.id));
                                 dismiss();
                             }}>添加所选模型{selected.size ? `（${selected.size}）` : ""}</Button>
                         </footer>

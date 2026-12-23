@@ -1,11 +1,11 @@
-import { type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, useRef, useState } from "react";
+import { type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { Slider } from "radix-ui";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@infinite-canvas/plugin-sdk/ui/tooltip";
 
 import { type CanvasTheme } from "@workbench/lib/canvas-theme";
 import { FadeContent, OptionHighlightGroup, OptionHighlightItem } from "@workbench/components/ui/react-bits";
 import { normalizeGenerationOptions, visibleOptions } from "@workbench/lib/generation-options";
-import { clampVideoSeconds, computeVideoSize, inferVideoRatio, parseAspectRatio, parseVideoResolution, readVideoDimensions, VIDEO_SECONDS_MAX, VIDEO_SECONDS_MIN, videoRatioOptions } from "@workbench/lib/media-size";
+import { clampVideoSeconds, computeVideoSize, inferVideoRatio, isMuseVideoModel, parseAspectRatio, parseVideoResolution, readVideoDimensions, VIDEO_SECONDS_MAX, VIDEO_SECONDS_MIN, videoRatioOptions } from "@workbench/lib/media-size";
 import { ArrowLeftRight } from "lucide-react";
 import { type AiConfig } from "@workbench/stores/use-config-store";
 
@@ -34,14 +34,20 @@ type VideoSettingsPanelProps = {
 export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = true, className = "w-[320px] space-y-4 rounded-2xl px-1 py-0.5" }: VideoSettingsPanelProps) {
     const seconds = Number(clampVideoSeconds(config.videoSeconds || "6"));
     const videoMode = normalizeVideoModeValue(config.videoMode);
-    const resolution = parseVideoResolution(config.vquality);
+    const museVideo = isMuseVideoModel(config.model || config.videoModel);
+    const resolution = museVideo ? "720" : parseVideoResolution(config.vquality);
     const selectedRatio = inferVideoRatio(config.videoSize || "auto");
     const dimensions = readVideoDimensions(config.videoSize || "auto", resolution, selectedRatio);
     const options = normalizeGenerationOptions(config.generationOptions);
-    const resolutionList = visibleOptions(options.videoResolution.filter((option) => option.enabled), resolution);
+    const resolutionList = museVideo
+        ? [{ value: "720", label: "720p" }]
+        : visibleOptions(options.videoResolution.filter((option) => option.enabled), resolution);
     const ratioEntries = options.videoRatio.map((option) => ({ ...option, ...(parseAspectRatio(option.value) ?? { width: 0, height: 0 }) }));
     const ratioList = visibleOptions(ratioEntries.filter((option) => option.enabled), selectedRatio)
         .map((option) => ({ ...option, ...(parseAspectRatio(option.value) ?? { width: 0, height: 0 }) }));
+    useEffect(() => {
+        if (museVideo && parseVideoResolution(config.vquality) !== "720") onConfigChange("vquality", "720");
+    }, [config.vquality, museVideo, onConfigChange]);
     const applySize = (nextResolution: string, ratio: string) => {
         onConfigChange("vquality", nextResolution);
         onConfigChange("videoSize", computeVideoSize(nextResolution, ratio));
@@ -109,8 +115,8 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
     );
 }
 
-export function videoResolutionLabel(value: string) {
-    return `${parseVideoResolution(value)}p`;
+export function videoResolutionLabel(value: string, model?: string) {
+    return `${isMuseVideoModel(model) ? "720" : parseVideoResolution(value)}p`;
 }
 
 export function videoSizeLabel(value: string) {

@@ -14,7 +14,7 @@ import { ModelIcon } from "@workbench/components/model-icon";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { defaultCallScriptId, detectChannelModel } from "@workbench/lib/model-utils";
 import { channels } from "@workbench/services/channels/runtime";
-import { channelWrites, configureHostedModels, createModelGroup, useConfigStore } from "@workbench/stores/use-config-store";
+import { channelWrites, createModelGroup, previewHostedModels, saveHostedModels, useConfigStore } from "@workbench/stores/use-config-store";
 import { listCallScripts, useCallScriptStore } from "@workbench/stores/use-call-script-store";
 import { modelCapabilities } from "@infinite-canvas/shared/models";
 import { ModelCallSelectModal } from "./model-call-select-modal";
@@ -101,12 +101,15 @@ export function ChannelEditorPanel({ channel, groupId, onChange, newChannel }: {
         setLoading(true);
         try {
             if (isHostedCanvas) {
-                const count = await configureHostedModels(controller.signal);
+                const catalog = await previewHostedModels(controller.signal);
                 if (controller.signal.aborted) return;
                 setSearch("");
                 setSelected(new Set());
-                if (count) toast.success(`已为当前账号配置 ${count} 个本站模型`, workbenchMessageOptions.success);
-                else toast.info("当前账号暂无可用模型，请在主站核对令牌与模型权限。", workbenchMessageOptions.info);
+                if (!catalog.length) {
+                    toast.info("当前账号暂无可用模型，请在主站核对令牌、分组和任务插件价格。", workbenchMessageOptions.info);
+                    return;
+                }
+                setFetched({ models: catalog.map((item) => item.id), catalog, trigger, signal: controller.signal });
                 return;
             }
             await channelWrites.flush();
@@ -230,7 +233,18 @@ export function ChannelEditorPanel({ channel, groupId, onChange, newChannel }: {
                     </div>
                 ) : <div className="py-8 text-center text-sm text-(--channel-secondary)">选择或新增 Key 分组，填写密钥并管理模型。</div>}
             </fieldset>
-            {fetched && group ? <ModelSelectModal group={group} {...fetched} onConfirm={addModels} onClose={() => setFetched(null)} /> : null}
+            {fetched && group ? <ModelSelectModal group={group} {...fetched} onConfirm={(names) => {
+                if (fetched.catalog) {
+                    void saveHostedModels(fetched.catalog, names, fetched.signal).then((count) => {
+                        if (fetched.signal.aborted) return;
+                        toast.success(`已配置 ${count} 个本站模型`, workbenchMessageOptions.success);
+                    }).catch((error) => {
+                        if (!fetched.signal.aborted) toast.error(error instanceof Error ? error.message : "保存模型配置失败", workbenchMessageOptions.error);
+                    });
+                } else {
+                    addModels(names);
+                }
+            }} onClose={() => setFetched(null)} /> : null}
             {callTarget ? <ModelCallSelectModal {...callTarget} onSelect={updateModel} onClose={() => setCallTarget(null)} /> : null}
         </div>
     );

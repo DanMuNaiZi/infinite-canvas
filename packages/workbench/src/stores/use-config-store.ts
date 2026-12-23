@@ -13,7 +13,7 @@ import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { isHostedCanvas } from "@workbench/lib/hosted-session";
 import { hostedBoardScope } from "@workbench/lib/shared-boards";
 import { preferenceStorage } from "@workbench/services/storage/persist";
-import { canonicalHostedChannels, listHostedModelCatalog } from "@workbench/services/channels/hosted";
+import { canonicalHostedChannels, hostedCatalogModel, listHostedModelCatalog, type HostedModelCatalogItem } from "@workbench/services/channels/hosted";
 import { listCallScripts } from "./use-call-script-store";
 import type { ModelChannel, ModelGroup, ChannelModel } from "@infinite-canvas/shared/channels";
 import type { CallScript, ModelCapability } from "@infinite-canvas/shared/models";
@@ -368,6 +368,31 @@ export async function configureHostedModels(signal: AbortSignal) {
     const saved = await channels.save([{ ...current, groups: [{ ...group, models: configuredModels }] }]);
     useConfigStore.setState((state) => ({ config: withChannels(state.config, saved) }));
     return configuredModels.length;
+}
+
+export async function previewHostedModels(signal: AbortSignal) {
+    return listHostedModelCatalog(signal);
+}
+
+export async function saveHostedModels(catalog: HostedModelCatalogItem[], selectedNames: string[], signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (channelWrites.saving) await channelWrites.flush();
+    signal?.throwIfAborted();
+
+    const [current] = canonicalHostedChannels(useConfigStore.getState().config.channels);
+    const group = current.groups[0];
+    const savedByName = new Map(group.models.map((model) => [model.name, model]));
+    const selected = new Set(selectedNames);
+    const additions = catalog
+        .filter((item) => item.available && selected.has(item.id))
+        .map((item) => savedByName.get(item.id) ?? hostedCatalogModel(item));
+    const models = [...group.models];
+    for (const model of additions) {
+        if (!savedByName.has(model.name)) models.push(model);
+    }
+    const saved = await channels.save([{ ...current, groups: [{ ...group, models }] }]);
+    useConfigStore.setState((state) => ({ config: withChannels(state.config, saved) }));
+    return models.length;
 }
 
 function withChannels(config: AiConfig, channels: ModelChannel[]): AiConfig {

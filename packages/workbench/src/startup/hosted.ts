@@ -30,16 +30,16 @@ export async function startHosted(userId?: string) {
     // Store modules capture their adapters when imported, so initialize those first.
     await Promise.all([
         loadWorkspaceConfig(),
-        import("../stores/use-config-store").then(async ({ configureHostedModels, loadChannelConfig }) => {
+        import("../stores/use-config-store").then(async ({ configureHostedModels, loadChannelConfig, useConfigStore }) => {
             await loadChannelConfig();
-            if (!boardId) return;
+            const group = useConfigStore.getState().config.channels[0]?.groups[0];
+            if (group?.models.length) return;
             const signal = hostedSessionSignal();
-            if (signal) {
-                try {
-                    await configureHostedModels(signal);
-                } catch (error) {
-                    if (!signal.aborted) console.warn("[web] shared board model setup deferred", error);
-                }
+            if (!signal) return;
+            try {
+                await configureHostedModels(signal);
+            } catch (error) {
+                if (!signal.aborted) console.warn("[web] hosted model setup deferred", error);
             }
         }),
     ]);
