@@ -209,7 +209,7 @@ function entrySummary(log: CreateLog) {
     ].filter(Boolean);
     return [
         modelOptionName(log.config.videoModel || log.model),
-        videoResolutionLabel(log.config.vquality),
+        videoResolutionLabel(log.config.vquality, log.config.videoModel || log.model),
         videoSizeLabel(log.config.size),
         videoSecondsLabel(log.config.videoSeconds),
         log.config.videoGenerateAudio === "true" ? "有声" : "",

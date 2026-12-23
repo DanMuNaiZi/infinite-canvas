@@ -46,6 +46,11 @@ export const videoRatioOptions = [
 export const VIDEO_SECONDS_MIN = 4;
 export const VIDEO_SECONDS_MAX = 30;
 
+export function isMuseVideoModel(value: string | undefined) {
+    const model = String(value || "").trim().split("::").pop()?.toLowerCase();
+    return model === "muse-video" || model === "muse-video-2.0";
+}
+
 export function normalizeMediaScale(value: string | undefined) {
     const scale = String(value || "").trim().toLowerCase();
     if (scale === "2k" || scale === "2048") return "2k";
